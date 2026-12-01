@@ -10,7 +10,7 @@ set -eu
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 image=${1:-localhost/test:latest}
 base=ghcr.io/void-linux/void-glibc-full:latest
-ctr=image-build
+ctr='image-build'
 
 export STORAGE_DRIVER=vfs
 export BUILDAH_ISOLATION=chroot

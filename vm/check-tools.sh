@@ -43,6 +43,36 @@ echo "disk: $disk $(disk_info "$disk")"
 '
 cat /tmp/check.log
 
+# The disk helpers on the real disk: root partition (not "dev[/deploy/id]"),
+# ESP by label on the same disk, UUID from the filesystem.
+# shellcheck disable=SC2016
+check "root, ESP and UUID found" sh -euc '
+. /usr/lib/void/common.sh
+dev=$(root_device)
+esp=$(esp_device "$dev")
+uuid=$(fs_uuid "$dev")
+echo "root=$dev esp=$esp uuid=$uuid"
+[ "$uuid" = "$(findmnt -no UUID /)" ]
+[ "$esp" = "$(findmnt -no SOURCE /boot/efi)" ]
+'
+cat /tmp/check.log
+check "void-rollback -l" void-rollback -l
+cat /tmp/check.log
+
+# void-grub on the real Btrfs top level, reading the UUID by itself, must
+# give the same config the disk booted from.
+top=/var/tmp/grub-top
+mkdir -p "$top"
+if mount -t btrfs -o subvolid=5 "$(findmnt -nvo SOURCE /)" "$top"; then
+    check "void-grub on the real disk" void-grub --root "$top" --write /tmp/grub.cfg
+    check "void-grub output = booted grub.cfg" cmp /tmp/grub.cfg /boot/efi/grub/grub.cfg
+    umount "$top"
+else
+    check "mount the Btrfs top level" false
+fi
+rmdir "$top"
+rm -f /tmp/grub.cfg
+
 # void-prune-firmware on a copy, with no VOID_FIRMWARE_KEEP set, so it has to
 # find the shipped keep list by itself.
 copy=/var/tmp/prune-test

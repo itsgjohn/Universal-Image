@@ -1,11 +1,11 @@
 #!/bin/sh
-# Generate a GRUB configuration for the deployments on the root filesystem.
+# Generate the GRUB configuration for the deployments on the Btrfs filesystem.
 #
-# The ESP carries the GRUB binaries and this config file. Each installed
-# deployment gets one menu entry; the newest is the default and older
-# ones are rollback entries.
-# Kernel file names are plain, so listing them with ls is safe.
-# shellcheck disable=SC2012
+# The ESP carries the GRUB binary (installed once by the Installer) and this
+# config file, which updates and rollbacks rewrite. Each deployment gets one
+# menu entry with the ID "void-<id>", booting the newest kernel in its own
+# /boot. "set default" names the chosen deployment; every other entry is a
+# fallback if that one cannot be loaded.
 
 set -eu
 
@@ -19,112 +19,117 @@ else
     . /usr/local/lib/void/common.sh
 fi
 
-need_root
-require_cmds date findmnt
-
 usage() {
     cat <<'EOF'
-usage: void-grub [options]
+usage: void-grub --root DIR [options]
 
 options:
+  -R, --root DIR     Btrfs top level holding deploy/ and @var (required)
   -w, --write FILE   write the config to FILE (default: stdout)
-  -R, --root DIR     inspect deployments under DIR (default: /)
-  -i, --id ID        mark ID as the default entry
+  -i, --id ID        default deployment (default: the ID in @var/lib/void/current)
+  -u, --uuid UUID    Btrfs UUID for root= (default: read from DIR's filesystem)
   -h, --help         show this help
 EOF
 }
 
 OUT=
-ROOT=/
+ROOT=
 DEFAULT_ID=
+ROOT_UUID=
 
 while [ $# -gt 0 ]; do
     case $1 in
         -w|--write) OUT=${2:-}; shift 2 ;;
         -R|--root) ROOT=${2:-}; shift 2 ;;
         -i|--id) DEFAULT_ID=${2:-}; shift 2 ;;
+        -u|--uuid) ROOT_UUID=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
 done
 
-ROOT=$(cd "$ROOT" && pwd)
+[ -n "$ROOT" ] || die "--root is required (the mounted Btrfs top level)"
+[ -d "$ROOT" ] || die "not a directory: $ROOT"
+ROOT=$(CDPATH='' cd -- "$ROOT" && pwd)
 
-# The Btrfs UUID is needed for the kernel root= parameter.
-if [ -r "$ROOT/@var/lib/void/root.uuid" ]; then
-    ROOT_UUID=$(cat "$ROOT/@var/lib/void/root.uuid")
+# The Btrfs UUID for root=. Read it from the filesystem itself, never from a
+# file that could go stale.
+if [ -z "$ROOT_UUID" ]; then
+    require_cmds findmnt
+    [ "$(findmnt -n -o FSTYPE --target "$ROOT")" = btrfs ] ||
+        die "$ROOT is not on Btrfs; pass --uuid"
+    ROOT_UUID=$(findmnt -n -o UUID --target "$ROOT") || ROOT_UUID=
+    if [ -z "$ROOT_UUID" ]; then
+        src=$(mount_source "$ROOT") || die "could not find the device of $ROOT"
+        ROOT_UUID=$(fs_uuid "$src") || die "could not read the Btrfs UUID"
+    fi
+fi
+
+# Extra kernel arguments: the machine's own line, if it has one.
+ARGS=$KERNEL_ARGS
+if [ -r "$ROOT/$STATE_DIR/kernel-args" ]; then
+    ARGS=$(tr '\n' ' ' < "$ROOT/$STATE_DIR/kernel-args" |
+        sed -e 's/^ *//' -e 's/ *$//')
+fi
+
+# Bootable deployments, newest first, as "<id> <kernel version>" lines.
+ENTRIES=
+for id in $(list_deployments_in "$ROOT"); do
+    if kver=$(deployment_kernel "$ROOT/$DEPLOY_PARENT/$id"); then
+        ENTRIES="$ENTRIES$id $kver
+"
+    else
+        warn "skipping deployment $id: no kernel with a matching initramfs"
+    fi
+done
+[ -n "$ENTRIES" ] || die "no bootable deployments under $ROOT/$DEPLOY_PARENT"
+
+has_entry() {
+    printf '%s' "$ENTRIES" | cut -d ' ' -f 1 | grep -qx "$1"
+}
+
+if [ -n "$DEFAULT_ID" ]; then
+    has_entry "$DEFAULT_ID" || die "deployment $DEFAULT_ID is missing or has no kernel"
 else
-    src=$(findmnt -n -o SOURCE --target "$ROOT" 2>/dev/null || true)
-    if [ -n "$src" ]; then
-        ROOT_UUID=$(blkid -s UUID -o value "$src" 2>/dev/null || true)
-    else
-        ROOT_UUID=
-    fi
-fi
-[ -n "$ROOT_UUID" ] || warn "could not determine the Btrfs UUID; entries will use label search"
-
-if [ -z "$DEFAULT_ID" ]; then
-    if [ -r "$ROOT/@var/lib/void/current" ]; then
-        DEFAULT_ID=$(cat "$ROOT/@var/lib/void/current")
-    else
-        DEFAULT_ID=$(list_deployments_in "$ROOT" | head -n 1 || true)
+    DEFAULT_ID=$(read_current "$ROOT") || DEFAULT_ID=
+    if [ -z "$DEFAULT_ID" ] || ! has_entry "$DEFAULT_ID"; then
+        newest=$(printf '%s' "$ENTRIES" | head -n 1 | cut -d ' ' -f 1)
+        warn "default ${DEFAULT_ID:-(none)} is not bootable; using $newest"
+        DEFAULT_ID=$newest
     fi
 fi
 
-IDS=$(list_deployments_in "$ROOT")
-[ -n "$IDS" ] || die "no deployments found under $ROOT/$DEPLOY_PARENT"
+# Menu positions of the other entries, in menu order: GRUB tries them in turn
+# if the default cannot be loaded.
+FALLBACK=$(printf '%s' "$ENTRIES" |
+    awk -v d="$DEFAULT_ID" '$1 != d { printf "%s%d", sep, NR - 1; sep = " " }')
 
-TMP=$(mktemp /tmp/void-grub.XXXXXX)
-trap 'rm -f "$TMP"' EXIT INT TERM
-
-{
+emit() {
     printf 'set timeout=5\n'
-    printf 'set default=0\n'
-    printf 'set fallback=1\n'
+    printf 'set default=void-%s\n' "$DEFAULT_ID"
+    [ -z "$FALLBACK" ] || printf 'set fallback="%s"\n' "$FALLBACK"
     printf '\n'
     printf 'serial --speed=115200\n'
     printf 'terminal_input console serial\n'
     printf 'terminal_output console serial\n'
-    printf '\n'
-} > "$TMP"
+    printf '%s' "$ENTRIES" | while read -r id kver; do
+        dir=/$DEPLOY_PARENT/$id
+        printf '\nmenuentry "Void (%s)" --id void-%s {\n' "$id" "$id"
+        printf '    search --no-floppy --fs-uuid --set=root %s\n' "$ROOT_UUID"
+        printf '    linux %s/boot/vmlinuz-%s root=UUID=%s rootflags=subvol=%s/%s,ro rootfstype=btrfs ro%s\n' \
+            "$dir" "$kver" "$ROOT_UUID" "$DEPLOY_PARENT" "$id" "${ARGS:+ $ARGS}"
+        printf '    initrd %s/boot/initramfs-%s.img\n' "$dir" "$kver"
+        printf '}\n'
+    done
+}
 
-# Kernel version is taken from the newest deployment.
-KERNEL_VER=
-for id in $IDS; do
-    if [ -n "$(ls "$ROOT/$DEPLOY_PARENT/$id/boot/vmlinuz-"* 2>/dev/null | head -n 1)" ]; then
-        k=$(ls "$ROOT/$DEPLOY_PARENT/$id/boot/vmlinuz-"* 2>/dev/null | head -n 1)
-        KERNEL_VER=${k##*/vmlinuz-}
-        break
-    fi
-done
-[ -n "$KERNEL_VER" ] || KERNEL_VER=$(cd "$ROOT/$DEPLOY_PARENT/$(echo "$IDS" | head -n 1)/boot" && ls vmlinuz-* | head -n 1 | sed 's/^vmlinuz-//')
-
-[ -n "$ROOT_UUID" ] || die "could not determine the Btrfs UUID"
-
-index=0
-for id in $IDS; do
-    if [ -z "$DEFAULT_ID" ] || [ "$id" = "$DEFAULT_ID" ] || [ "$index" -eq 0 ]; then
-        label="Void ($id)"
-    else
-        label="Void rollback ($id)"
-    fi
-    {
-        printf 'menuentry "%s" {\n' "$label"
-        if [ -n "$ROOT_UUID" ]; then
-            printf '    search --no-floppy --fs-uuid --set=root %s\n' "$ROOT_UUID"
-        else
-            printf '    search --no-floppy --label %s --set=root\n' "$ROOT_LABEL"
-        fi
-        printf '    linux /%s/%s/boot/vmlinuz-%s root=UUID=%s rootflags=subvol=%s/%s,ro rootfstype=btrfs ro quiet\n' \
-            "$DEPLOY_PARENT" "$id" "$KERNEL_VER" "$ROOT_UUID" "$DEPLOY_PARENT" "$id"
-        printf '    initrd /%s/%s/boot/initramfs-%s.img\n' "$DEPLOY_PARENT" "$id" "$KERNEL_VER"
-        printf '}\n\n'
-    } >> "$TMP"
-    index=$((index + 1))
-done
-
-if [ -n "$OUT" ]; then
-    cp "$TMP" "$OUT"
-else
-    cat "$TMP"
+if [ -z "$OUT" ]; then
+    emit
+    exit 0
 fi
+
+# Write a new file and rename it over the old one, so the ESP never holds a
+# half-written config.
+mkdir -p "$(dirname -- "$OUT")"
+emit > "$OUT.new"
+mv -f "$OUT.new" "$OUT"
