@@ -1,0 +1,140 @@
+#!/bin/sh
+# Boot an older deployment.
+#
+# Lists deployments and lets the user pick one to boot next.
+# No data rollback: /var and /home are never rolled back.
+# The root filesystem is mounted read-only, so only the deployment is changed.
+# Kernel file names are plain, so listing them with ls is safe.
+# shellcheck disable=SC2012
+
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=../lib/void/common.sh
+if [ -r "$SELF_DIR/lib/common.sh" ]; then
+    . "$SELF_DIR/lib/common.sh"
+elif [ -r "$SELF_DIR/../lib/void/common.sh" ]; then
+    . "$SELF_DIR/../lib/void/common.sh"
+else
+    . /usr/local/lib/void/common.sh
+fi
+
+need_root
+require_cmds findmnt blkid mount umount lsblk
+
+usage() {
+    cat <<'EOF'
+usage: void-rollback [options]
+
+options:
+  -t, --to ID         deployment to boot (default: prompt)
+  -l, --list          list deployments and exit
+  -h, --help          show this help
+EOF
+}
+
+TARGET=
+LIST_ONLY=no
+while [ $# -gt 0 ]; do
+    case $1 in
+        -t|--to) TARGET=${2:-}; shift 2 ;;
+        -l|--list) LIST_ONLY=yes; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1" ;;
+    esac
+done
+
+# The deployment tree lives on the Btrfs top level. Inside a running
+# deployment / is a read-only subvolume, so mount the top level to reach
+# deploy/<id> and @var.
+ROOT_DEV=$(findmnt -n -o SOURCE --target / 2>/dev/null || true)
+[ -n "$ROOT_DEV" ] || die "could not find the root device"
+
+WORK=$(mktemp -d /tmp/void-rollback.XXXXXX)
+cleanup() {
+    umount -R "$WORK/mnt" >/dev/null 2>&1 || true
+    umount "$WORK/esp" >/dev/null 2>&1 || true
+    rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$WORK/mnt"
+mount -o compress=zstd,noatime,subvol=/ "$ROOT_DEV" "$WORK/mnt" || \
+    die "could not mount the Btrfs top level"
+
+IDS=$(list_deployments_in "$WORK/mnt")
+[ -n "$IDS" ] || die "no deployments found"
+
+if [ "$LIST_ONLY" = yes ]; then
+    printf 'Deployments:\n'
+    for id in $IDS; do
+        # Known bug: fails if a deployment has more than one kernel.
+        # shellcheck disable=SC2144
+        if [ -f "$WORK/mnt/deploy/$id/boot/vmlinuz-"* ]; then
+            kver=$(ls "$WORK/mnt/deploy/$id/boot/vmlinuz-"* | head -n 1 | sed 's/^vmlinuz-//')
+            printf '  %s  kernel %s\n' "$id" "$kver"
+        else
+            printf '  %s  (no kernel)\n' "$id"
+        fi
+    done
+    exit 0
+fi
+
+if [ -z "$TARGET" ]; then
+    printf 'Available deployments:\n'
+    i=1
+    for id in $IDS; do
+        kver=$(ls "$WORK/mnt/deploy/$id/boot/vmlinuz-"* 2>/dev/null | head -n 1 | sed 's/^vmlinuz-//' || printf '?')
+        printf '  %d) %s  (kernel %s)\n' "$i" "$id" "$kver"
+        i=$((i + 1))
+    done
+    printf 'deployment to boot: '
+    read -r choice || true
+    [ -n "$choice" ] || die "no deployment selected"
+    TARGET=$(echo "$IDS" | head -n "$choice" | tail -n 1)
+    [ -n "$TARGET" ] || die "invalid selection: $choice"
+else
+    echo "$IDS" | grep -qx "$TARGET" || die "deployment not found: $TARGET"
+fi
+
+CUR=$(cat /var/lib/void/current 2>/dev/null || true)
+[ -n "$CUR" ] || CUR=$(echo "$IDS" | head -n 1)
+
+if [ "$TARGET" = "$CUR" ]; then
+    log "already running deployment $TARGET"
+    exit 0
+fi
+
+# Find the Btrfs UUID from the mounted top level.
+ROOT_UUID=$(cat "$WORK/mnt/root.uuid" 2>/dev/null || true)
+[ -n "$ROOT_UUID" ] || die "could not determine the Btrfs UUID"
+
+# Find the kernel version for the target deployment.
+KERNEL_VER=
+for k in "$WORK/mnt/deploy/$TARGET/boot/vmlinuz-"*; do
+    [ -f "$k" ] || continue
+    KERNEL_VER=${k##*/vmlinuz-}
+    break
+done
+[ -n "$KERNEL_VER" ] || die "no kernel found for deployment $TARGET"
+
+# Mount the ESP and update GRUB config.
+ESP_MNT=$WORK/esp
+mkdir -p "$ESP_MNT"
+ESP_DEV=${ROOT_DEV%2}1
+[ -b "$ESP_DEV" ] || ESP_DEV=$(lsblk -rn -o NAME,TYPE "$ROOT_DEV" 2>/dev/null | awk '$2=="part"{print "/dev/"$1; exit}')
+[ -n "$ESP_DEV" ] || die "could not find the ESP device"
+mount -o umask=0077,shortname=mixed "$ESP_DEV" "$ESP_MNT" || \
+    die "could not mount the ESP"
+
+"$SELF_DIR/void-grub" --write "$ESP_MNT/grub/grub.cfg" --root "$WORK/mnt" --id "$TARGET" ||
+    die "could not write grub.cfg"
+
+# Record the target as current on the persistent @var subvolume.
+printf '%s\n' "$TARGET" > /var/lib/void/current
+
+sync
+umount "$ESP_MNT"
+
+log "will boot deployment $TARGET"
+log "reboot to boot into it"

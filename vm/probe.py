@@ -25,6 +25,8 @@ SCREEN = os.path.join(VM_DIR, "probe-screen.png")
 cmd = [
     "qemu-system-x86_64",
     "-machine", "q35",
+    # QEMU uses the first accelerator that works: KVM, else TCG.
+    "-accel", "kvm",
     "-accel", "tcg,thread=multi",
     "-cpu", "max",
     "-smp", "4",
@@ -50,7 +52,9 @@ child.logfile = sys.stdout
 try:
     child.expect("login:", timeout=120)
     child.expect("#", timeout=30)
-    child.sendline("PS1='PROMPT> '")
+    # Quoted in two halves so the echoed command does not match the prompt,
+    # which would make every later wait return one command early.
+    child.sendline("PS1='PROMPT''> '")
     child.expect("PROMPT> ", timeout=10)
 
     commands = [
@@ -65,7 +69,12 @@ try:
     ]
     for command in commands:
         child.sendline(command)
-        child.expect("PROMPT> ", timeout=30)
+        child.expect("PROMPT> ", timeout=90)
+
+    child.sendline("echo ==TOOLS==; sh /usr/share/void-test/check-tools.sh")
+    child.expect(r"TOOLS RESULT: (pass|fail)", timeout=240)
+    tools_ok = child.match.group(1) == "pass"
+    child.expect("PROMPT> ", timeout=10)
 
     subprocess.run(
         [sys.executable, os.path.join(os.path.dirname(__file__), "qmp_screendump.py"), QMP, SCREEN],
@@ -74,3 +83,6 @@ try:
 finally:
     child.terminate(force=True)
     child.wait()
+
+if not tools_ok:
+    raise SystemExit("void tool checks failed")

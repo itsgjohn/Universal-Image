@@ -23,7 +23,6 @@ tar -xf "$rootfs" -C "$vm/kernel" "./boot/$kernel" "./boot/$initrd"
 
 qemu-img create -f raw "$base" 8G >/dev/null
 LIBGUESTFS_BACKEND=direct \
-LIBGUESTFS_BACKEND_SETTINGS=force_tcg=1 \
 LIBGUESTFS_MEMSIZE=1024 \
 guestfish -a "$base" < "$repo/vm/stage1.gf" > "$vm/stage1.out"
 

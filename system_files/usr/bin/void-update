@@ -1,0 +1,130 @@
+#!/bin/sh
+# Create a new deployment from an image and make it the default.
+#
+# Pulls the OCI image, unpacks it into deploy/<id>, copies machine-specific
+# files forward, prunes firmware on the new deployment, regenerates the
+# GRUB configuration on the ESP, records the new deployment as current and
+# reboots. /var and /home are never rolled back.
+
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+if [ -r "$SELF_DIR/lib/common.sh" ]; then
+    LIB_DIR=$SELF_DIR/lib; SHARE_DIR=$SELF_DIR
+elif [ -r "$SELF_DIR/../lib/void/common.sh" ]; then
+    LIB_DIR=$SELF_DIR/../lib/void; SHARE_DIR=$SELF_DIR/../share/void
+else
+    LIB_DIR=/usr/local/lib/void; SHARE_DIR=/usr/local/share/void
+fi
+# shellcheck source-path=SCRIPTDIR source=../lib/void/common.sh
+. "$LIB_DIR/common.sh"
+
+need_root
+require_cmds tar btrfs blkid findmnt date mount lsblk
+
+usage() {
+    cat <<'EOF'
+usage: void-update [options]
+
+options:
+  -r, --image REF   image reference (default: ghcr.io/itsgjohn/universal-image:latest)
+  -n, --no-reboot   do not reboot after a successful update
+  -h, --help        show this help
+EOF
+}
+
+REBOOT=yes
+while [ $# -gt 0 ]; do
+    case $1 in
+        -r|--image) IMAGE_REF=${2:-}; shift 2 ;;
+        -n|--no-reboot) REBOOT=no; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1" ;;
+    esac
+done
+IMAGE_REF=${IMAGE_REF:-$IMAGE_REPO:$IMAGE_TAG}
+
+CURRENT=$(current_deployment || true)
+[ -n "$CURRENT" ] || die "no current deployment found"
+
+# The deployment tree and @var live on the Btrfs top level. Inside a
+# running deployment / is the deployment subvolume, so mount the Btrfs
+# filesystem's top level to reach deploy/<id> and @var.
+ROOT_DEV=$(findmnt -n -o SOURCE --target / 2>/dev/null || true)
+[ -n "$ROOT_DEV" ] || die "could not find the root device"
+
+WORK=$(mktemp -d /tmp/void-update.XXXXXX)
+cleanup() {
+    umount -R "$WORK/mnt" >/dev/null 2>&1 || true
+    rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$WORK/mnt"
+mount -o compress=zstd,noatime,subvol=/ "$ROOT_DEV" "$WORK/mnt" || \
+    die "could not mount the Btrfs top level"
+trap 'umount -R "$WORK/mnt" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT INT TERM
+
+CUR_PATH=/deploy/$CURRENT
+[ -d "$WORK/mnt/$CUR_PATH" ] || die "current deployment missing: $CUR_PATH"
+
+log "current deployment: $CURRENT"
+log "image: $IMAGE_REF"
+
+NEW_ID=$(deployment_id)
+[ "$NEW_ID" != "$CURRENT" ] || NEW_ID=$(date -u +%Y%m%d%H%M%S)
+NEW_PATH=/deploy/$NEW_ID
+[ ! -e "$WORK/mnt/$NEW_PATH" ] || die "deployment already exists: $NEW_PATH"
+
+log "pulling $IMAGE_REF"
+sh "$LIB_DIR/oci-fetch.sh" "$IMAGE_REF" "$WORK/rootfs" "$WORK/ocicache" || \
+    die "could not fetch image"
+ROOTFS=$WORK/rootfs
+[ -d "$ROOTFS" ] || die "image unpack failed: no rootfs"
+
+log "unpacking image into $NEW_PATH"
+mkdir -p "$WORK/mnt/$NEW_PATH"
+tar --numeric-owner --xattrs --acls -C "$ROOTFS" -cf - . |
+    tar --numeric-owner --xattrs --acls -C "$WORK/mnt/$NEW_PATH" -xf -
+
+log "copying machine state from $CURRENT"
+for d in etc/machine-id etc/hostname etc/hosts etc/localtime; do
+    src="$WORK/mnt/$CUR_PATH/$d"
+    [ -e "$src" ] || continue
+    mkdir -p "$WORK/mnt/$NEW_PATH/$(dirname "$d")"
+    cp -a "$src" "$WORK/mnt/$NEW_PATH/$d"
+done
+
+if [ -x "$SELF_DIR/void-prune-firmware" ]; then
+    log "pruning firmware"
+    VOID_FIRMWARE_KEEP=${VOID_FIRMWARE_KEEP:-$SHARE_DIR/firmware-keep} \
+        "$SELF_DIR/void-prune-firmware" "$WORK/mnt/$NEW_PATH" || \
+        warn "firmware pruning reported errors"
+fi
+
+# Record the new deployment and regenerate the boot configuration.
+printf '%s\n' "$NEW_ID" > "$WORK/mnt/@var/lib/void/current"
+
+ESP_MNT=$WORK/esp
+mkdir -p "$ESP_MNT"
+ESP_DEV=${ROOT_DEV%2}1
+[ -b "$ESP_DEV" ] || ESP_DEV=$(lsblk -rn -o NAME,TYPE "$ROOT_DEV" 2>/dev/null | awk '$2=="part"{print "/dev/"$1; exit}')
+[ -n "$ESP_DEV" ] || die "could not find the ESP device"
+mount -o umask=0077,shortname=mixed "$ESP_DEV" "$ESP_MNT" || \
+    die "could not mount the ESP"
+trap 'umount "$ESP_MNT" >/dev/null 2>&1 || true; umount -R "$WORK/mnt" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT INT TERM
+
+"$SELF_DIR/void-grub" --write "$ESP_MNT/grub/grub.cfg" --root "$WORK/mnt" --id "$NEW_ID" || \
+    die "could not write grub.cfg"
+
+sync
+umount "$ESP_MNT"
+log "deployment $NEW_ID is now the default"
+log "previous deployment: $CURRENT"
+
+if [ "$REBOOT" = yes ]; then
+    log "rebooting"
+    reboot
+else
+    log "reboot to boot into $NEW_ID"
+fi

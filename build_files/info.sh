@@ -18,6 +18,9 @@ require() {
 
 echo "==> Setting permissions on system files"
 chmod 0755 /usr/bin/acct /usr/bin/hudo /usr/bin/void-session
+chmod 0755 /usr/bin/void-update /usr/bin/void-rollback /usr/bin/void-grub \
+    /usr/bin/void-prune-firmware /usr/lib/void/oci-fetch.sh
+chmod 0644 /usr/lib/void/common.sh /usr/share/void/firmware-keep
 chmod 0400 /etc/doas.conf
 
 echo "==> Runit: keep the root read-only"
@@ -201,6 +204,12 @@ require test -x /usr/bin/doas
 require test -x /usr/bin/mango
 require test -x /usr/bin/noctalia
 require test -x /usr/bin/void-session
+for tool in update rollback grub prune-firmware; do
+    require test -x "/usr/bin/void-$tool"
+done
+require test -r /usr/lib/void/common.sh
+require test -x /usr/lib/void/oci-fetch.sh
+require test -s /usr/share/void/firmware-keep
 require test -x /usr/bin/fish
 require test -x /usr/bin/dbus-run-session
 require test -x /usr/bin/pipewire

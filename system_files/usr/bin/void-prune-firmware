@@ -1,0 +1,109 @@
+#!/bin/sh
+# Conservative firmware pruning for the immutable Void image.
+#
+# Runs at install time and again after every update, on the new deployment
+# before it becomes the default. Removes everything under
+# /usr/lib/firmware except the globs in the keep list. Every run appends a
+# summary to /var/log/firmware-prune.log on the persistent @var subvolume.
+#
+# usage: void-prune-firmware [ROOT]
+#   ROOT is the deployment root to prune (default /).
+
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+TARGET=${1:-/}
+KEEP=${VOID_FIRMWARE_KEEP:-/etc/void/firmware-keep}
+LOG=${VOID_FIRMWARE_LOG:-/var/log/firmware-prune.log}
+# The keep list sits next to the script in a source tree, and in
+# ../share/void when installed in /usr/bin.
+DEFAULT_KEEP=$SELF_DIR/firmware-keep
+[ -r "$DEFAULT_KEEP" ] || DEFAULT_KEEP=$SELF_DIR/../share/void/firmware-keep
+
+FW=$TARGET/usr/lib/firmware
+
+log() { printf '%s\n' "==> $*"; }
+
+[ "$(id -u)" -eq 0 ] || { echo "error: must run as root" >&2; exit 1; }
+[ -d "$FW" ] || { log "no $FW directory, nothing to do"; exit 0; }
+
+if [ ! -r "$KEEP" ]; then
+    if [ -r "$TARGET/etc/void/firmware-keep" ]; then
+        KEEP=$TARGET/etc/void/firmware-keep
+    elif [ -r "$DEFAULT_KEEP" ]; then
+        KEEP=$DEFAULT_KEEP
+    else
+        echo "error: no firmware keep list found" >&2
+        exit 1
+    fi
+fi
+
+# fw_kept <relative-path>
+# A path is kept when a rule matches it exactly, or when any leading
+# directory component matches a rule (so "amdgpu" keeps amdgpu/*).
+# The rules are globs, so the case patterns are deliberately unquoted.
+# shellcheck disable=SC2254
+fw_kept() {
+    rel=$1
+    [ -n "$rel" ] || return 1
+    while IFS= read -r rule || [ -n "$rule" ]; do
+        case $rule in
+            ''|'#'*) continue ;;
+        esac
+        case $rel in
+            $rule) return 0 ;;
+        esac
+        dir=$rel
+        while [ "$dir" != "${dir%/*}" ]; do
+            dir=${dir%/*}
+            case $dir in
+                $rule) return 0 ;;
+            esac
+        done
+    done < "$KEEP"
+    return 1
+}
+
+mkdir -p "$(dirname "$TARGET$LOG")"
+
+before_bytes=$(du -sk "$FW" 2>/dev/null | awk '{print $1}')
+
+list_files=/tmp/.fw-files.$$
+list_dirs=/tmp/.fw-dirs.$$
+find "$FW" -type f -print 2>/dev/null |
+    sed "s#^$FW/##" > "$list_files"
+find "$FW" -mindepth 1 -type d -print 2>/dev/null |
+    sed "s#^$FW##" | sort -r > "$list_dirs"
+
+removed=0
+kept=0
+
+while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if fw_kept "$rel"; then
+        kept=$((kept + 1))
+    elif rm -f "$FW/$rel" 2>/dev/null; then
+        removed=$((removed + 1))
+    fi
+done < "$list_files"
+
+while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    [ "$dir" = / ] && continue
+    rmdir "$FW$dir" 2>/dev/null || true
+done < "$list_dirs"
+
+rm -f "$list_files" "$list_dirs"
+
+after_bytes=$(du -sk "$FW" 2>/dev/null | awk '{print $1}')
+
+{
+    printf '%s ' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'root=%s removed=%s kept=%s before=%sK after=%sK\n' \
+        "$TARGET" "$removed" "$kept" "$before_bytes" "$after_bytes"
+} >> "$TARGET$LOG"
+
+log "firmware prune: removed $removed files, kept $kept files"
+log "firmware size: ${before_bytes}K -> ${after_bytes}K"
+log "log: $TARGET$LOG"
