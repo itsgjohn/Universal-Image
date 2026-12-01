@@ -2,10 +2,12 @@
 # Create a new deployment from an image and make it the default.
 #
 # Creates deploy/<id> as a Btrfs subvolume, unpacks the OCI image straight
-# into it, copies machine-specific files forward, prunes firmware, makes the
-# subvolume read-only, rewrites grub.cfg on the ESP and only then records the
+# into it, copies machine-specific files forward, prunes firmware, applies the
+# user's keep lists (void-localize), makes the subvolume read-only, rewrites grub.cfg on the ESP and only then records the
 # new deployment as current. If any step fails, the half-made deployment is
 # deleted and grub.cfg and current are left as they were.
+# After a successful update old deployments are deleted (KEEP_DEPLOYMENTS in
+# common.sh); a failure there is only a warning.
 # /var and /home are never rolled back.
 
 set -eu
@@ -46,7 +48,7 @@ done
 IMAGE_REF=${IMAGE_REF:-$IMAGE_REPO:$IMAGE_TAG}
 
 need_root
-require_cmds btrfs blkid findmnt lsblk mount umount podman tar mktemp sort
+require_cmds btrfs blkid findmnt lsblk mount umount podman tar mktemp sort grep
 
 # Only Podman's small run-time state goes to /tmp (a RAM tmpfs). The image
 # itself is unpacked straight into the new subvolume on disk.
@@ -87,8 +89,13 @@ CURRENT=$(read_current "$TOP") || CURRENT=$(booted_deployment) ||
 [ -d "$TOP/$DEPLOY_PARENT/$CURRENT" ] ||
     die "current deployment missing: $DEPLOY_PARENT/$CURRENT"
 
+# The plain date only for the first deployment of the day. Later ones take a
+# timestamp, even if that first one has been pruned since: reusing its ID
+# would sort the newest deployment as the oldest of the day.
 NEW_ID=$(deployment_id)
-[ ! -e "$TOP/$DEPLOY_PARENT/$NEW_ID" ] || NEW_ID=$(date -u +%Y%m%d%H%M%S)
+if list_deployments_in "$TOP" | grep -q "^$NEW_ID"; then
+    NEW_ID=$(date -u +%Y%m%d%H%M%S)
+fi
 [ ! -e "$TOP/$DEPLOY_PARENT/$NEW_ID" ] ||
     die "deployment already exists: $DEPLOY_PARENT/$NEW_ID"
 
@@ -126,6 +133,13 @@ if [ -x "$SELF_DIR/void-prune-firmware" ]; then
         warn "firmware pruning reported errors"
 fi
 
+# The user's languages, keymaps and fonts, from the keep files on @var.
+if [ -x "$SELF_DIR/void-localize" ]; then
+    log "applying languages, keymaps and fonts"
+    "$SELF_DIR/void-localize" "$NEW_DIR" ||
+        warn "localization reported errors"
+fi
+
 btrfs property set "$NEW_DIR" ro true ||
     die "could not make $DEPLOY_PARENT/$NEW_ID read-only"
 
@@ -142,6 +156,20 @@ DONE=yes
 
 log "deployment $NEW_ID is now the default"
 log "previous deployment: $CURRENT (void-rollback -t $CURRENT)"
+
+# The update is committed. Only now delete old deployments, and never let a
+# problem here turn a successful update into a failed one.
+if ! OLD_IDS=$(prune_list "$TOP"); then
+    warn "old deployments were not pruned"
+elif [ -n "$OLD_IDS" ]; then
+    # shellcheck disable=SC2086  # one ID per word
+    prune_deployments "$TOP" $OLD_IDS ||
+        warn "some old deployments were not deleted"
+    refresh_grub "$SELF_DIR/void-grub" "$TOP" "$ROOT_UUID" "$NEW_ID" \
+        "$GRUB_CFG" "$WORK/grub.cfg.unpruned" ||
+        warn "could not rewrite $GRUB_CFG; it may list deleted deployments"
+    sync
+fi
 
 if [ "$REBOOT" = yes ]; then
     trap - 0

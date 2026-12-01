@@ -20,12 +20,12 @@ check() {
 
 ls -l /usr/bin/void-* /usr/lib/void/* /usr/share/void/firmware-keep
 
-for tool in update rollback grub prune-firmware; do
+for tool in update rollback grub prune prune-firmware; do
     check "void-$tool is executable" test -x "/usr/bin/void-$tool"
 done
 check "firmware-keep present" test -s /usr/share/void/firmware-keep
 
-for tool in update rollback grub; do
+for tool in update rollback grub prune; do
     check "void-$tool -h" "void-$tool" -h
     head -n 1 /tmp/check.log
 done
@@ -57,6 +57,9 @@ echo "root=$dev esp=$esp uuid=$uuid"
 '
 cat /tmp/check.log
 check "void-rollback -l" void-rollback -l
+cat /tmp/check.log
+
+check "void-prune --dry-run" void-prune --dry-run
 cat /tmp/check.log
 
 # void-grub on the real Btrfs top level, reading the UUID by itself, must

@@ -8,6 +8,22 @@ fallback_shell() {
     exec /bin/sh -l
 }
 
+# load_xkb_env: export the keyboard layouts void-localize wrote for this
+# deployment. The file is parsed, never executed.
+load_xkb_env() {
+    [ -r /etc/void/xkb.env ] || return 0
+    while IFS='=' read -r key value; do
+        case $value in
+            *[!A-Za-z0-9_.,@:+-]*) continue ;;
+        esac
+        case $key in
+            XKB_DEFAULT_LAYOUT) export XKB_DEFAULT_LAYOUT="$value" ;;
+            XKB_DEFAULT_VARIANT) export XKB_DEFAULT_VARIANT="$value" ;;
+            XKB_DEFAULT_OPTIONS) export XKB_DEFAULT_OPTIONS="$value" ;;
+        esac
+    done < /etc/void/xkb.env
+}
+
 if [ "${1:-}" = "--session" ]; then
     shift
 
@@ -32,6 +48,7 @@ if [ "${1:-}" = "--session" ]; then
         /usr/bin/wireplumber >/dev/null 2>&1 &
     fi
 
+    load_xkb_env
     /usr/bin/mango >>"${HOME:-/tmp}/.mango.log" 2>&1 || true
     fallback_shell
 fi

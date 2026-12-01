@@ -2,10 +2,11 @@
 
 The update image is rootfs.tar (test-A) with a different build marker
 (test-B), minus usr/lib/firmware, usr/lib/llvm and every regular file over
-4 MiB outside /boot, the kernel modules, libc and libcrypto (desktop and media libraries,
-big tools), so it stays small: the update unpacks about three times inside
-the VM and the whole test must fit the 10 GB disk cap. The VM still boots it
-to a serial login; the desktop is not part of the update test. It is one gzip-compressed layer, built by streaming, so the
+4 MiB outside /boot, the kernel modules, libc, libcrypto and language data
+(desktop and media libraries, big tools), so it stays small: the update
+unpacks about three times inside the VM and the whole test must fit the 10 GB
+disk cap. The VM still boots it to a serial login; the desktop is not part of
+the update test. It is one gzip-compressed layer, built by streaming, so the
 full image is never unpacked on the host. File capabilities and other xattrs
 travel in the tar's PAX headers.
 """
@@ -25,9 +26,11 @@ OUT = os.path.join(VM, "update-B.tar")
 LAYER_TMP = os.path.join(VM, "update-layer.tmp")
 MARKER = "./usr/share/void/build-id"
 DROP = ("./usr/lib/firmware", "./usr/lib/llvm")
-# libc and libcrypto are over 4 MiB but every program needs them.
+# libc and libcrypto are over 4 MiB but every program needs them. Language
+# data is kept whole: the update test prunes and compiles it.
 KEEP_BIG = ("./boot/", "./usr/lib/modules/", "./usr/lib/libc.so.6",
-            "./usr/lib/libcrypto.so.3")
+            "./usr/lib/libcrypto.so.3", "./usr/lib/locale/",
+            "./usr/share/locale/", "./usr/share/i18n/")
 BIG = 4 << 20
 
 

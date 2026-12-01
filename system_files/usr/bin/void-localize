@@ -1,0 +1,643 @@
+#!/bin/sh
+# Apply the user's languages, keyboard layouts and fonts to a deployment.
+#
+# Runs at install time and again after every update, on the new deployment
+# before it is made read-only. /etc is replaced by every update, so the
+# user's choices live on the persistent @var subvolume and are applied again
+# each time. Every run appends to /var/log/localize.log on @var.
+#
+# usage: void-localize [ROOT]
+#   ROOT is the deployment root to change (default /).
+#
+# Files in $VOID_KEEP_DIR (default /var/lib/void/keep.d, on the running
+# system; the Installer points it at the target's @var):
+#   locales     shell globs of locale names to compile and keep
+#   keymaps     shell globs of console keymap names to keep
+#   fonts       Void font package names; missing ones are installed, other
+#               font packages removed
+#   settings    KEY=value lines (VOID_LOCALE, VOID_EXTRA_LOCALES,
+#               VOID_KEYMAP, VOID_XKB_LAYOUT, VOID_XKB_VARIANT,
+#               VOID_XKB_OPTIONS); parsed, never executed
+#   fonts.conf  fontconfig file, installed as /etc/fonts/local.conf
+# The three lists hold one entry per line, "#" comments and blank lines
+# ignored. A missing or empty list leaves that category alone.
+#
+# The locales C, POSIX and en_US.UTF-8, the keymap "us" and the fonts in
+# FONT_FLOOR are always kept. A step that fails is only reported: the other
+# steps still run, and the exit status is 1.
+
+set -u
+# Character ranges below must mean ASCII only.
+LC_ALL=C
+export LC_ALL
+
+KEEP_DIR=${VOID_KEEP_DIR:-/var/lib/void/keep.d}
+# Deliberately not under ROOT: a deployment's own /var is hidden by @var.
+LOG=${VOID_LOCALIZE_LOG:-/var/log/localize.log}
+
+# Never removed: the image's text font and Noctalia's icons.
+FONT_FLOOR='dejavu-fonts-ttf nerd-fonts-symbols-ttf'
+# Never removed: font infrastructure, not fonts the user picks.
+FONT_INFRA='fontconfig font-alias font-util mkfontscale libfontenc'
+
+failed=0
+WORK=
+MOUNTED_DEV=
+MOUNTED_PROC=
+DB_LINK=
+DB_OLD_TARGET=
+CACHE_MADE=
+
+# ---------------------------------------------------------------------------
+# Messages
+# ---------------------------------------------------------------------------
+
+# record <text>: add a time-stamped line to the log. A log that cannot be
+# written does not stop anything.
+record() {
+    { printf '%s root=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        "${TARGET:-?}" "$1" >> "$LOG"; } 2>/dev/null || true
+}
+
+log() {
+    printf '==> %s\n' "$*"
+    record "$*"
+}
+
+warn() {
+    printf 'warning: %s\n' "$*" >&2
+    record "warning: $*"
+}
+
+fail() {
+    failed=1
+    warn "$*"
+}
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || { echo "error: must run as root" >&2; exit 1; }
+[ $# -le 1 ] || { echo "usage: void-localize [ROOT]" >&2; exit 1; }
+TARGET=${1:-/}
+TARGET=$(CDPATH='' cd -- "$TARGET" && pwd) ||
+    { echo "error: no such directory: ${1:-/}" >&2; exit 1; }
+# R is the prefix for paths inside the deployment: empty when ROOT is /.
+R=${TARGET%/}
+
+# shellcheck disable=SC2329  # called by the traps
+cleanup() {
+    rc=$?
+    if [ -n "$DB_LINK" ]; then
+        rm -f "$DB_LINK"
+        [ -z "$DB_OLD_TARGET" ] || ln -s "$DB_OLD_TARGET" "$DB_LINK" ||
+            warn "could not restore $DB_LINK"
+    fi
+    [ -z "$CACHE_MADE" ] || rm -rf "$CACHE_MADE"
+    for m in $MOUNTED_PROC $MOUNTED_DEV; do
+        umount "$R/$m" 2>/dev/null || umount -l "$R/$m" ||
+            warn "could not unmount $R/$m"
+    done
+    [ -z "$WORK" ] || rm -rf "$WORK"
+    exit "$rc"
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+WORK=$(mktemp -d /tmp/void-localize.XXXXXX) ||
+    { echo "error: cannot make a work directory" >&2; exit 1; }
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+
+# mount_chroot: give programs run inside the deployment /dev and /proc. If
+# mounting is not possible they are run without.
+mount_chroot() {
+    [ -n "$R" ] || return 0
+    if [ -z "$MOUNTED_DEV" ] && [ -d "$R/dev" ] &&
+        mount --bind /dev "$R/dev" 2>/dev/null; then
+        MOUNTED_DEV=dev
+    fi
+    if [ -z "$MOUNTED_PROC" ] && [ -d "$R/proc" ] &&
+        mount -t proc proc "$R/proc" 2>/dev/null; then
+        MOUNTED_PROC=proc
+    fi
+}
+
+# install_file <source> <destination>: replace the destination (even if it is
+# a symlink) with a world-readable copy of the source.
+install_file() {
+    mkdir -p "$(dirname "$2")" &&
+        cp "$1" "$2.new" &&
+        chmod 0644 "$2.new" &&
+        mv -f "$2.new" "$2"
+}
+
+# read_list <name>: write the entries of keep file <name> to $WORK/<name>,
+# without comments and blank lines. Succeeds only if there is at least one.
+read_list() {
+    : > "$WORK/$1"
+    [ -f "$KEEP_DIR/$1" ] || return 1
+    # read trims leading and trailing blanks.
+    while read -r entry || [ -n "$entry" ]; do
+        case $entry in
+            ''|'#'*) continue ;;
+        esac
+        printf '%s\n' "$entry"
+    done < "$KEEP_DIR/$1" > "$WORK/$1"
+    [ -s "$WORK/$1" ]
+}
+
+# matches <name> <rules file>: some rule, taken as a glob, matches the name.
+# shellcheck disable=SC2254  # the rules are globs
+matches() {
+    while IFS= read -r rule; do
+        case $1 in
+            $rule) return 0 ;;
+        esac
+    done < "$2"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+# Only the settings file counts, never variables inherited from the caller.
+VOID_LOCALE=
+VOID_EXTRA_LOCALES=
+VOID_KEYMAP=
+VOID_XKB_LAYOUT=
+VOID_XKB_VARIANT=
+VOID_XKB_OPTIONS=
+
+read_settings() {
+    [ -f "$KEEP_DIR/settings" ] || return 0
+    while read -r line || [ -n "$line" ]; do
+        case $line in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) warn "settings: ignoring line without '=': $line"; continue ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}
+        case $key in
+            VOID_LOCALE|VOID_EXTRA_LOCALES|VOID_KEYMAP) ;;
+            VOID_XKB_LAYOUT|VOID_XKB_VARIANT|VOID_XKB_OPTIONS) ;;
+            *) warn "settings: ignoring unknown key: $key"; continue ;;
+        esac
+        case $value in
+            *[!A-Za-z0-9_.,@:+-]*)
+                warn "settings: rejected $key, it has characters that are not allowed"
+                continue ;;
+        esac
+        case $key in
+            VOID_LOCALE) VOID_LOCALE=$value ;;
+            VOID_EXTRA_LOCALES) VOID_EXTRA_LOCALES=$value ;;
+            VOID_KEYMAP) VOID_KEYMAP=$value ;;
+            VOID_XKB_LAYOUT) VOID_XKB_LAYOUT=$value ;;
+            VOID_XKB_VARIANT) VOID_XKB_VARIANT=$value ;;
+            VOID_XKB_OPTIONS) VOID_XKB_OPTIONS=$value ;;
+        esac
+    done < "$KEEP_DIR/settings"
+}
+
+# ---------------------------------------------------------------------------
+# Locales
+# ---------------------------------------------------------------------------
+
+# available_locales: "name charset" for every locale the deployment can
+# compile, taken from the (mostly commented out) lines of libc-locales.
+available_locales() {
+    sed 's/^[#[:space:]]*//' "$R/etc/default/libc-locales" |
+        while read -r name charset rest; do
+            [ -n "$charset" ] && [ -z "$rest" ] || continue
+            case $name$charset in
+                */*) continue ;;
+            esac
+            case $name in
+                C|C.*|POSIX) continue ;;
+            esac
+            [ -e "$R/usr/share/i18n/charmaps/$charset.gz" ] ||
+                [ -e "$R/usr/share/i18n/charmaps/$charset" ] || continue
+            printf '%s %s\n' "$name" "$charset"
+        done | sort -u
+}
+
+# compile_locale <name> <charset>: add the locale to the deployment's
+# locale-archive, using the deployment's own localedef and locale sources.
+compile_locale() {
+    # The source name is the locale name without ".charset":
+    # ca_ES.UTF-8@valencia comes from ca_ES@valencia.
+    input=${1%%.*}
+    case $1 in
+        *.*@*) input=$input@${1##*@} ;;
+    esac
+    rc=0
+    if [ -n "$R" ]; then
+        chroot "$R" /usr/bin/localedef -i "$input" -f "$2" "$1" \
+            </dev/null || rc=$?
+    else
+        localedef -i "$input" -f "$2" "$1" </dev/null || rc=$?
+    fi
+    # 1 means "compiled, with warnings".
+    [ "$rc" -le 1 ]
+}
+
+# do_locales <have list: yes|no>
+do_locales() {
+    conf=$R/etc/default/libc-locales
+    if [ ! -f "$conf" ]; then
+        fail "no $conf; locales left alone"
+        return
+    fi
+    available_locales > "$WORK/available"
+
+    # What the settings file names.
+    printf '%s\n' "$VOID_LOCALE" "$VOID_EXTRA_LOCALES" | tr ',' '\n' |
+        sed '/^$/d' > "$WORK/wanted-settings"
+    while IFS= read -r want; do
+        case $want in
+            C|C.*|POSIX) continue ;;
+        esac
+        grep -q "^$(printf '%s' "$want" | sed 's/\./\\./g') " "$WORK/available" ||
+            fail "unknown locale in settings: $want"
+    done < "$WORK/wanted-settings"
+
+    : > "$WORK/selected"
+    : > "$WORK/languages"
+    listed=0
+    while read -r name charset; do
+        picked=no
+        if [ "$1" = yes ] && matches "$name" "$WORK/locales"; then
+            picked=yes
+            listed=$((listed + 1))
+        fi
+        if grep -qxF -- "$name" "$WORK/wanted-settings"; then
+            picked=yes
+        fi
+        if [ "$picked" = yes ]; then
+            printf '%s\n' "${name%%[_.@]*}" >> "$WORK/languages"
+        elif [ "$name" != en_US.UTF-8 ]; then
+            continue
+        fi
+        printf '%s %s\n' "$name" "$charset" >> "$WORK/selected"
+    done < "$WORK/available"
+
+    mount_chroot
+    : > "$WORK/compiled"
+    while read -r name charset; do
+        if compile_locale "$name" "$charset"; then
+            printf '%s\n' "$name" >> "$WORK/compiled"
+        else
+            fail "could not compile locale $name"
+        fi
+    done < "$WORK/selected"
+    log "locales compiled: $(tr '\n' ' ' < "$WORK/compiled")"
+
+    # Enable exactly the selected locales, so that a later reconfigure of
+    # glibc-locales builds the same set.
+    if awk '
+        FILENAME == ARGV[1] { keep[$1 " " $2] = 1; next }
+        {
+            line = $0
+            sub(/^[# \t]*/, "", line)
+            n = split(line, f, /[ \t]+/)
+            if (n >= 2 && f[3] == "" && ((f[1] " " f[2]) in keep))
+                print f[1] " " f[2]
+            else if ($0 !~ /^[ \t]*(#|$)/)
+                print "#" $0
+            else
+                print
+        }' "$WORK/selected" "$conf" > "$WORK/libc-locales" &&
+        install_file "$WORK/libc-locales" "$conf"; then
+        :
+    else
+        fail "could not write $conf"
+    fi
+
+    if [ "$1" = yes ]; then
+        if [ "$listed" -eq 0 ]; then
+            fail "no locale matches the locales list; translations left alone"
+        else
+            prune_translations
+        fi
+    fi
+
+    case $VOID_LOCALE in
+        '') return ;;
+        C|C.*|POSIX) ;;
+        *)
+            if ! grep -qxF -- "$VOID_LOCALE" "$WORK/compiled"; then
+                fail "locale.conf left alone: $VOID_LOCALE is not compiled"
+                return
+            fi ;;
+    esac
+    : > "$WORK/locale.conf"
+    if [ -f "$R/etc/locale.conf" ]; then
+        sed '/^[[:space:]]*LANG=/d' "$R/etc/locale.conf" > "$WORK/locale.conf"
+    fi
+    {
+        printf 'LANG=%s\n' "$VOID_LOCALE"
+        cat "$WORK/locale.conf"
+    } > "$WORK/locale.conf.new"
+    if install_file "$WORK/locale.conf.new" "$R/etc/locale.conf"; then
+        log "locale.conf: LANG=$VOID_LOCALE"
+    else
+        fail "could not write $R/etc/locale.conf"
+    fi
+}
+
+# prune_translations: remove /usr/share/locale/<dir> unless its language (the
+# part before "_", "." or "@") is English or one of the kept ones.
+prune_translations() {
+    printf 'en\n' >> "$WORK/languages"
+    removed=0
+    for dir in "$R/usr/share/locale"/*/; do
+        [ -d "$dir" ] || continue
+        dir=${dir%/}
+        name=${dir##*/}
+        grep -qxF -- "${name%%[_.@]*}" "$WORK/languages" && continue
+        if rm -rf "$dir"; then
+            removed=$((removed + 1))
+        else
+            fail "could not remove $dir"
+        fi
+    done
+    log "translations: removed $removed languages, kept $(sort -u "$WORK/languages" | tr '\n' ' ')"
+}
+
+# ---------------------------------------------------------------------------
+# Console keymaps
+# ---------------------------------------------------------------------------
+
+# keymap_name <path>: "…/de-latin1.map.gz" gives "de-latin1".
+keymap_name() {
+    _n=${1##*/}
+    _n=${_n%.gz}
+    printf '%s\n' "${_n%.map}"
+}
+
+# map_included <keymap file>: the names it includes.
+map_included() {
+    case $1 in
+        *.gz) gzip -dc "$1" ;;
+        *) cat "$1" ;;
+    esac 2>/dev/null |
+        sed -n 's/^[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+prune_keymaps() {
+    maps=$R/usr/share/kbd/keymaps
+    if [ ! -d "$maps" ]; then
+        fail "no $maps; keymaps left alone"
+        return
+    fi
+    # Everything in an include directory stays, whatever its name.
+    find "$maps" \( -name '*.map' -o -name '*.map.gz' \) \
+        ! -path '*/include/*' > "$WORK/maps"
+
+    : > "$WORK/kept-maps"
+    listed=0
+    while IFS= read -r file; do
+        name=$(keymap_name "$file")
+        if matches "$name" "$WORK/keymaps"; then
+            listed=$((listed + 1))
+        elif [ "$name" != us ] && [ "$name" != "$VOID_KEYMAP" ]; then
+            continue
+        fi
+        printf '%s\n' "$file" >> "$WORK/kept-maps"
+    done < "$WORK/maps"
+    if [ "$listed" -eq 0 ]; then
+        fail "no keymap matches the keymaps list; keymaps left alone"
+        return
+    fi
+
+    # A kept keymap may include, or be a symlink to, another one outside the
+    # include directories. Follow those until nothing new turns up.
+    cp "$WORK/kept-maps" "$WORK/todo"
+    while [ -s "$WORK/todo" ]; do
+        : > "$WORK/next"
+        while IFS= read -r file; do
+            map_included "$file" > "$WORK/includes"
+            if [ -L "$file" ]; then
+                readlink "$file" >> "$WORK/includes"
+            fi
+            while IFS= read -r inc; do
+                inc=$(keymap_name "$inc")
+                while IFS= read -r other; do
+                    [ "$(keymap_name "$other")" = "$inc" ] || continue
+                    grep -qxF -- "$other" "$WORK/kept-maps" && continue
+                    printf '%s\n' "$other" >> "$WORK/kept-maps"
+                    printf '%s\n' "$other" >> "$WORK/next"
+                done < "$WORK/maps"
+            done < "$WORK/includes"
+        done < "$WORK/todo"
+        mv "$WORK/next" "$WORK/todo"
+    done
+
+    removed=0
+    while IFS= read -r file; do
+        grep -qxF -- "$file" "$WORK/kept-maps" && continue
+        if rm -f "$file"; then
+            removed=$((removed + 1))
+        else
+            fail "could not remove $file"
+        fi
+    done < "$WORK/maps"
+    find "$maps" -mindepth 1 -depth -type d -empty -exec rmdir {} \; 2>/dev/null
+    log "keymaps: removed $removed, kept $(wc -l < "$WORK/kept-maps")"
+}
+
+set_console_keymap() {
+    [ -n "$VOID_KEYMAP" ] || return 0
+    if [ -z "$(find "$R/usr/share/kbd/keymaps" \
+        \( -name "$VOID_KEYMAP.map" -o -name "$VOID_KEYMAP.map.gz" \) \
+        2>/dev/null)" ]; then
+        fail "rc.conf left alone: no keymap $VOID_KEYMAP"
+        return
+    fi
+    : > "$WORK/rc.conf"
+    if [ -f "$R/etc/rc.conf" ]; then
+        sed '/^[[:space:]]*KEYMAP=/d' "$R/etc/rc.conf" > "$WORK/rc.conf"
+    fi
+    printf 'KEYMAP="%s"\n' "$VOID_KEYMAP" >> "$WORK/rc.conf"
+    if install_file "$WORK/rc.conf" "$R/etc/rc.conf"; then
+        log "rc.conf: KEYMAP=$VOID_KEYMAP"
+    else
+        fail "could not write $R/etc/rc.conf"
+    fi
+}
+
+# void-session reads this file and exports the variables before Mango starts.
+write_xkb_env() {
+    [ -n "$VOID_XKB_LAYOUT$VOID_XKB_VARIANT$VOID_XKB_OPTIONS" ] || return 0
+    {
+        [ -z "$VOID_XKB_LAYOUT" ] ||
+            printf 'XKB_DEFAULT_LAYOUT=%s\n' "$VOID_XKB_LAYOUT"
+        [ -z "$VOID_XKB_VARIANT" ] ||
+            printf 'XKB_DEFAULT_VARIANT=%s\n' "$VOID_XKB_VARIANT"
+        [ -z "$VOID_XKB_OPTIONS" ] ||
+            printf 'XKB_DEFAULT_OPTIONS=%s\n' "$VOID_XKB_OPTIONS"
+    } > "$WORK/xkb.env"
+    if install_file "$WORK/xkb.env" "$R/etc/void/xkb.env"; then
+        log "xkb.env: layout=$VOID_XKB_LAYOUT variant=$VOID_XKB_VARIANT options=$VOID_XKB_OPTIONS"
+    else
+        fail "could not write $R/etc/void/xkb.env"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Fonts
+# ---------------------------------------------------------------------------
+
+# setup_xbps: make the deployment's package database usable. It lives in
+# /usr/share/xbps-db and is reached through /var/db/xbps, which is missing in
+# a deployment that is not running (its /var is empty).
+setup_xbps() {
+    [ -n "$R" ] || return 0
+    [ -d "$R/usr/share/xbps-db" ] || return 1
+    link=$R/var/db/xbps
+    if [ -L "$link" ]; then
+        # An absolute link would lead to the running system's database.
+        DB_OLD_TARGET=$(readlink "$link") && rm -f "$link" || return 1
+    elif [ -e "$link" ]; then
+        return 1
+    fi
+    mkdir -p "$R/var/db" || return 1
+    ln -s ../../usr/share/xbps-db "$link" || return 1
+    DB_LINK=$link
+    [ -e "$R/var/cache/xbps" ] || CACHE_MADE=$R/var/cache/xbps
+}
+
+pkg_installed() {
+    xbps-query -r "$TARGET" --property=pkgver "$1" </dev/null >/dev/null 2>&1
+}
+
+# font_package <name>: an ordinary font package. It has font files under
+# /usr/share/fonts, none of them X11 bitmap fonts, and besides those only
+# what belongs to a font: a license, fontconfig rules, software-centre data.
+# A package with anything else (a program, a console font) does not count.
+font_package() {
+    xbps-query -r "$TARGET" -f "$1" </dev/null > "$WORK/files" 2>/dev/null ||
+        return 1
+    fonts=no
+    while IFS= read -r file; do
+        case $file in
+            /usr/share/fonts/X11/*) return 1 ;;
+            /usr/share/fonts/*) fonts=yes ;;
+            /usr/share/licenses/*|/usr/share/metainfo/*) ;;
+            /usr/share/fontconfig/*|/etc/fonts/*) ;;
+            *) return 1 ;;
+        esac
+    done < "$WORK/files"
+    [ "$fonts" = yes ]
+}
+
+do_fonts() {
+    if ! setup_xbps; then
+        fail "no usable package database; fonts left alone"
+        return
+    fi
+    mount_chroot
+
+    : > "$WORK/keep-fonts"
+    : > "$WORK/missing-fonts"
+    while IFS= read -r pkg; do
+        case $pkg in
+            -*|*[!A-Za-z0-9_.+-]*)
+                fail "fonts: not a package name: $pkg"
+                continue ;;
+        esac
+        printf '%s\n' "$pkg" >> "$WORK/keep-fonts"
+    done < "$WORK/fonts"
+    if [ ! -s "$WORK/keep-fonts" ]; then
+        fail "fonts: no valid package name; fonts left alone"
+        return
+    fi
+    # shellcheck disable=SC2086  # one name per word
+    printf '%s\n' $FONT_FLOOR >> "$WORK/keep-fonts"
+
+    while IFS= read -r pkg; do
+        pkg_installed "$pkg" || printf '%s\n' "$pkg"
+    done < "$WORK/keep-fonts" > "$WORK/missing-fonts"
+    if [ -s "$WORK/missing-fonts" ]; then
+        xbps-install -r "$TARGET" -S </dev/null ||
+            fail "could not refresh the package repositories"
+        # One at a time, so that one bad name does not block the others.
+        while IFS= read -r pkg; do
+            if xbps-install -r "$TARGET" -y "$pkg" </dev/null; then
+                log "fonts: installed $pkg"
+            else
+                fail "fonts: could not install $pkg"
+            fi
+        done < "$WORK/missing-fonts"
+    fi
+
+    if ! xbps-query -r "$TARGET" -l </dev/null > "$WORK/installed"; then
+        fail "could not list the installed packages; no fonts removed"
+        return
+    fi
+    # Lines look like "ii name-1.0_1  description".
+    while read -r _ pkgver _; do
+        pkg=${pkgver%-*}
+        grep -qxF -- "$pkg" "$WORK/keep-fonts" && continue
+        case " $FONT_INFRA " in
+            *" $pkg "*) continue ;;
+        esac
+        font_package "$pkg" || continue
+        users=$(xbps-query -r "$TARGET" -X "$pkg" </dev/null 2>/dev/null |
+            tr '\n' ' ')
+        if [ -n "$users" ]; then
+            log "fonts: kept $pkg, needed by $users"
+        elif xbps-remove -r "$TARGET" -y "$pkg" </dev/null; then
+            log "fonts: removed $pkg"
+        else
+            fail "fonts: could not remove $pkg"
+        fi
+    done < "$WORK/installed"
+}
+
+set_fontconfig() {
+    [ -s "$KEEP_DIR/fonts.conf" ] || return 0
+    if install_file "$KEEP_DIR/fonts.conf" "$R/etc/fonts/local.conf"; then
+        log "installed /etc/fonts/local.conf"
+    else
+        fail "could not write $R/etc/fonts/local.conf"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+
+if [ ! -d "$KEEP_DIR" ]; then
+    log "no $KEEP_DIR, nothing to do"
+    exit 0
+fi
+read_settings
+
+have_locales=no
+if read_list locales; then
+    have_locales=yes
+fi
+if [ "$have_locales" = yes ] || [ -n "$VOID_LOCALE$VOID_EXTRA_LOCALES" ]; then
+    do_locales "$have_locales"
+fi
+
+if read_list keymaps; then
+    prune_keymaps
+fi
+set_console_keymap
+write_xkb_env
+
+if read_list fonts; then
+    do_fonts
+fi
+set_fontconfig
+
+if [ "$failed" -eq 0 ]; then
+    log "localize finished"
+else
+    warn "localize finished with errors"
+fi
+exit "$failed"

@@ -1,12 +1,17 @@
-"""End-to-end test of void-update and void-rollback on the UEFI test disk.
+"""End-to-end test of void-update, void-rollback and pruning on the UEFI disk.
 
 Run vm/make-update.py and vm/build-disk.sh first (the update image must be on
-the disk). One run is three boots of the same disk through OVMF and GRUB:
+the disk). One run is five boots of the same disk through OVMF and GRUB:
   1. test-A: a failed update leaves nothing behind; then a real update from
      the local oci-archive, which reboots by itself.
   2. test-B: marker, current, read-only subvolume, file capability; then
      void-rollback to the old deployment and reboot.
-  3. test-A again: the rollback is what GRUB boots.
+  3. test-A again: the rollback is what GRUB boots. A snapshot posing as an
+     older deployment is added; a second update (-n) deletes it by itself and
+     keeps the three real ones; void-prune refuses the default and the
+     running one.
+  4. the third deployment: void-prune --dry-run, then -y deletes the oldest.
+  5. the newest deployment still boots.
 Serial output goes to /work/vm/e2e.log (grep it). Exit 0 = every check passed.
 """
 import os
@@ -23,6 +28,8 @@ VM_DIR = "/work/vm"
 BASE_IMG = os.path.join(VM_DIR, "base.img")
 RUN_IMG = os.path.join(VM_DIR, "e2e.qcow2")
 LOG = os.path.join(VM_DIR, "e2e.log")
+# An older ID than the base disk's, for the snapshot void-update must delete.
+FAKE_ID = "20250101"
 OVMF_DIR = "/usr/share/edk2/ovmf"
 OVMF_CODE = os.path.join(OVMF_DIR, "OVMF_CODE_4M.qcow2")
 OVMF_VARS = os.path.join(VM_DIR, "ovmf-vars-e2e.qcow2")
@@ -115,6 +122,23 @@ def state():
             value("CFG", "cksum /boot/efi/grub/grub.cfg"))
 
 
+def entries():
+    """The deployment IDs in grub.cfg's menu, sorted."""
+    return value("ENTRIES", "sed -n 's/^menuentry .* --id void-\\([0-9]*\\) .*/\\1/p' "
+                 "/boot/efi/grub/grub.cfg | sort | tr '\\n' ' '").split()
+
+
+def on_disk(*ids):
+    return deployments().split() == sorted(f"deploy/{i}" for i in ids)
+
+
+def boot_into(wanted, label):
+    boot()
+    login()
+    cmdline = value("CMDLINE", "cat /proc/cmdline")
+    check(label, f"subvol=deploy/{wanted}," in cmdline, cmdline[-60:])
+
+
 def wait_exit(timeout):
     """The VM ran 'reboot'; with -no-reboot QEMU exits instead."""
     child.expect(pexpect.EOF, timeout=timeout)
@@ -186,6 +210,53 @@ try:
     check("booted the old subvolume", f"subvol=deploy/{OLD_ID}" in cmdline, cmdline[-60:])
     check("current stays the old deployment", value("CUR", "cat /var/lib/void/current") == OLD_ID)
     check("both deployments still on disk", len(deployments().split()) == 2, deployments())
+
+    # A read-only snapshot costs almost no disk; a fourth real update would.
+    code, out = run("mkdir -p /var/tmp/top && "
+                    "mount -t btrfs -o subvolid=5 \"$(findmnt -nvo SOURCE /)\" /var/tmp/top && "
+                    f"btrfs subvolume snapshot -r /var/tmp/top/deploy/{OLD_ID} "
+                    f"/var/tmp/top/deploy/{FAKE_ID} && umount /var/tmp/top")
+    check("added an older deployment", code == 0 and on_disk(FAKE_ID, OLD_ID, new_id), deployments())
+
+    code, out = run(f"void-update -n -r {UPDATE_REF}", 900)
+    match = re.search(r"new deployment: (\d+)", out)
+    third = match.group(1) if match else "none"
+    check("second update succeeded", code == 0 and match is not None, f"rc={code}")
+    check("second update takes a newer ID", third > new_id, third)
+    check("update deleted only the fourth-newest",
+          re.findall(r"deleting deployment (\d+)", out) == [FAKE_ID])
+    check("keep=3: three deployments", on_disk(OLD_ID, new_id, third), deployments())
+    check("update rewrote grub.cfg", entries() == sorted([OLD_ID, new_id, third]), str(entries()))
+
+    # Here the default (third) and the running one (old) differ.
+    before = state()
+    for target, kind in ((third, "default"), (OLD_ID, "running")):
+        code, out = run(f"void-prune -y {new_id} {target}")
+        check(f"void-prune refuses the {kind} deployment",
+              code != 0 and f"is the {kind} deployment" in out, f"rc={code}")
+    check("refusals changed nothing", state() == before)
+    child.sendline("reboot")
+    wait_exit(120)
+
+    # ---- boot 4: manual pruning -----------------------------------------
+    boot_into(third, "boot 4: the second update booted")
+    before = state()
+    code, out = run("KEEP_DEPLOYMENTS=2 void-prune --dry-run")
+    listed = re.findall(r"^  (\d+)\r*$", out, re.M)
+    check("dry run lists only the oldest", code == 0 and listed == [OLD_ID], f"rc={code} {listed}")
+    check("dry run changed nothing", state() == before)
+    code, out = run("KEEP_DEPLOYMENTS=2 void-prune -y", 120)
+    check("void-prune -y succeeded", code == 0, f"rc={code}")
+    check("oldest subvolume is gone", on_disk(new_id, third), deployments())
+    check("grub.cfg has exactly the two left", entries() == sorted([new_id, third]), str(entries()))
+    check("nothing left mounted",
+          value("MNT", "grep -c void-prune /proc/mounts || true") == "0")
+    child.sendline("reboot")
+    wait_exit(120)
+
+    # ---- boot 5: still boots --------------------------------------------
+    boot_into(third, "boot 5: boots the newest deployment")
+    check("two deployments after reboot", on_disk(new_id, third), deployments())
     child.sendline("poweroff")
     child.expect(pexpect.EOF, timeout=120)
 except (pexpect.TIMEOUT, pexpect.EOF) as error:

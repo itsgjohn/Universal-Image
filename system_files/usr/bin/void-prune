@@ -1,0 +1,133 @@
+#!/bin/sh
+# Delete old deployments by hand.
+#
+# Without IDs: delete what void-update would delete (KEEP_DEPLOYMENTS in
+# common.sh). With IDs: delete exactly those. The default and the running
+# deployment are never deleted. Rewrites grub.cfg afterwards.
+# /var and /home are not touched.
+
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=../lib/void/common.sh
+if [ -r "$SELF_DIR/lib/common.sh" ]; then
+    . "$SELF_DIR/lib/common.sh"
+elif [ -r "$SELF_DIR/../lib/void/common.sh" ]; then
+    . "$SELF_DIR/../lib/void/common.sh"
+else
+    . /usr/local/lib/void/common.sh
+fi
+
+usage() {
+    cat <<'USAGE'
+usage: void-prune [options] [ID...]
+
+Without IDs, delete old deployments, keeping KEEP_DEPLOYMENTS (default 3):
+the default, the running one and the newest others. With IDs, delete exactly
+those; the default and the running deployment are refused.
+
+options:
+      --dry-run       only list what would be deleted
+  -y, --yes           do not ask before deleting
+  -h, --help          show this help
+USAGE
+}
+
+DRY_RUN=no
+ASSUME_YES=no
+# Collect the IDs while removing the options from "$@".
+_left=$#
+while [ "$_left" -gt 0 ]; do
+    arg=$1
+    shift
+    _left=$((_left - 1))
+    case $arg in
+        --dry-run) DRY_RUN=yes ;;
+        -y|--yes) ASSUME_YES=yes ;;
+        -h|--help) usage; exit 0 ;;
+        -*) die "unknown option: $arg" ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+
+need_root
+require_cmds btrfs findmnt blkid lsblk mount umount sort mktemp
+
+WORK=$(mktemp -d /tmp/void-prune.XXXXXX)
+
+cleanup() {
+    rc=$?
+    close_system || warn "could not unmount everything under $WORK"
+    remove_work "$WORK" || true
+    exit "$rc"
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+# A dry run only reads the Btrfs filesystem, so it leaves the ESP alone.
+if [ "$DRY_RUN" = yes ]; then
+    open_system "$WORK" noesp
+else
+    open_system "$WORK"
+fi
+
+CURRENT=$(read_current "$TOP") || die "no default deployment recorded"
+[ -d "$TOP/$DEPLOY_PARENT/$CURRENT" ] ||
+    die "default deployment missing: $DEPLOY_PARENT/$CURRENT"
+BOOTED=$(booted_deployment) || BOOTED=
+IDS=$(list_deployments_in "$TOP")
+
+# exists <id>: an exact match against the list, never a pattern or a path.
+exists() {
+    for _have in $IDS; do
+        [ "$_have" != "$1" ] || return 0
+    done
+    return 1
+}
+
+if [ $# -gt 0 ]; then
+    # Check every ID before deleting any of them.
+    LIST=
+    for id in "$@"; do
+        exists "$id" || die "deployment not found: $id (nothing deleted)"
+        [ "$id" != "$CURRENT" ] ||
+            die "$id is the default deployment (nothing deleted)"
+        [ "$id" != "$BOOTED" ] ||
+            die "$id is the running deployment (nothing deleted)"
+        LIST="$LIST$id
+"
+    done
+    LIST=$(printf '%s' "$LIST" | sort -ru)
+else
+    LIST=$(prune_list "$TOP") || die "cannot decide what to delete"
+fi
+
+if [ -z "$LIST" ]; then
+    log "nothing to delete"
+    exit 0
+fi
+
+printf 'Deployments to delete:\n'
+for id in $LIST; do
+    printf '  %s\n' "$id"
+done
+
+[ "$DRY_RUN" != yes ] || exit 0
+
+# Without the old config there is nothing to restore if rewriting fails.
+GRUB_CFG=$ESP/grub/grub.cfg
+[ -f "$GRUB_CFG" ] || die "no GRUB configuration at $GRUB_CFG"
+
+if [ "$ASSUME_YES" != yes ]; then
+    confirm "Delete them permanently?" || die "aborted; nothing deleted"
+fi
+
+failed=no
+# shellcheck disable=SC2086  # one ID per word
+prune_deployments "$TOP" $LIST || failed=yes
+refresh_grub "$SELF_DIR/void-grub" "$TOP" "$ROOT_UUID" "$CURRENT" \
+    "$GRUB_CFG" "$WORK/grub.cfg.old" ||
+    die "could not rewrite $GRUB_CFG; it may list deleted deployments"
+sync
+[ "$failed" = no ] || die "some deployments were not deleted"
+log "done"

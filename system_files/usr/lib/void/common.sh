@@ -16,6 +16,11 @@ IMAGE_TAG=${IMAGE_TAG:-latest}
 # Deployments live in <btrfs top level>/$DEPLOY_PARENT/<id>.
 DEPLOY_PARENT=${DEPLOY_PARENT:-deploy}
 
+# How many deployments pruning keeps: the default, the running one, then the
+# newest others until this many are kept (3 = the default and two updates
+# back). The default and the running one are kept even if this is lower.
+KEEP_DEPLOYMENTS=${KEEP_DEPLOYMENTS:-3}
+
 # Filesystem labels.
 ROOT_LABEL=${ROOT_LABEL:-voidroot}
 ESP_LABEL=${ESP_LABEL:-ESP}
@@ -156,6 +161,95 @@ deployment_kernel() {
     _v=$(deployment_kernels "$1" | tail -n 1)
     [ -n "$_v" ] || return 1
     printf '%s\n' "$_v"
+}
+
+# ---------------------------------------------------------------------------
+# Deleting old deployments
+# ---------------------------------------------------------------------------
+
+# prune_list <top>: the IDs pruning would delete, one per line, newest first.
+# The default and the running deployment are never listed. Fails without
+# listing anything if KEEP_DEPLOYMENTS is not a number or the default is
+# unknown or missing, because then nothing is safe to delete.
+prune_list() {
+    case $KEEP_DEPLOYMENTS in
+        ''|*[!0-9]*)
+            warn "KEEP_DEPLOYMENTS is not a number: $KEEP_DEPLOYMENTS"
+            return 1 ;;
+    esac
+    _default=$(read_current "$1") || {
+        warn "no default deployment recorded"
+        return 1
+    }
+    [ -d "$1/$DEPLOY_PARENT/$_default" ] || {
+        warn "default deployment missing: $DEPLOY_PARENT/$_default"
+        return 1
+    }
+    _running=$(booted_deployment) || _running=
+    _all=$(list_deployments_in "$1")
+
+    # Count the protected ones first: an older default or running deployment
+    # takes one of the places even though it sorts after newer ones.
+    _kept=0
+    for _d in $_all; do
+        if [ "$_d" = "$_default" ] || [ "$_d" = "$_running" ]; then
+            _kept=$((_kept + 1))
+        fi
+    done
+    for _d in $_all; do
+        if [ "$_d" = "$_default" ] || [ "$_d" = "$_running" ]; then
+            continue
+        fi
+        if [ "$_kept" -lt "$KEEP_DEPLOYMENTS" ]; then
+            _kept=$((_kept + 1))
+        else
+            printf '%s\n' "$_d"
+        fi
+    done
+}
+
+# delete_deployment <top> <id>: delete the subvolume deploy/<id>. It does not
+# check whether the deployment is in use; callers must (see prune_list).
+delete_deployment() {
+    case $2 in
+        ''|.|..|*/*) warn "invalid deployment ID: $2"; return 1 ;;
+    esac
+    _path=$1/$DEPLOY_PARENT/$2
+    btrfs property set "$_path" ro false >/dev/null 2>&1 || true
+    btrfs subvolume delete "$_path" >/dev/null || {
+        warn "could not delete $DEPLOY_PARENT/$2"
+        return 1
+    }
+}
+
+# prune_deployments <top> [id]...: delete the given deployments, or without
+# IDs everything prune_list names. Tries every one; fails if any could not be
+# deleted. grub.cfg still lists deleted ones until refresh_grub runs.
+prune_deployments() {
+    _top=$1
+    shift
+    if [ $# -eq 0 ]; then
+        _list=$(prune_list "$_top") || return 1
+        # shellcheck disable=SC2086  # one ID per word
+        set -- $_list
+    fi
+    _rc=0
+    for _old in "$@"; do
+        log "deleting deployment $_old"
+        delete_deployment "$_top" "$_old" || _rc=1
+    done
+    return "$_rc"
+}
+
+# refresh_grub <void-grub> <top> <uuid> <default id> <grub.cfg> <backup>:
+# write grub.cfg again for the same default. If that fails, put back the copy
+# saved in <backup> and fail.
+refresh_grub() {
+    cp "$5" "$6" || return 1
+    if ! "$1" --root "$2" --uuid "$3" --id "$4" --write "$5"; then
+        cp "$6" "$5" || warn "could not restore $5"
+        return 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
