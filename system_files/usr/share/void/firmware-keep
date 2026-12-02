@@ -1,70 +1,15 @@
-# Firmware keep list for the immutable Void image.
+# Always-keep list for void-prune-firmware.
 #
-# Everything under /usr/lib/firmware is removed at install time and on
-# every update except the paths matched here. Rules are shell globs
-# matched against paths relative to /usr/lib/firmware. A rule that names
-# a directory keeps that whole directory.
+# void-prune-firmware keeps, on each machine, the firmware its own hardware
+# uses, all firmware a USB driver may ask for, firmware no driver declares,
+# and this CPU vendor's microcode. Everything else under /usr/lib/firmware is
+# removed at install time and on every update.
 #
-# The list is deliberately conservative: CPU microcode, graphics, Wi-Fi,
-# Bluetooth, Ethernet, and the audio DSPs that laptops actually need.
-# Add machine-specific blobs here, or install a package that carries
-# them into /var later.
-
-# CPU microcode
-amd-ucode
-
-# Graphics
-i915
-xe
-amdgpu
-radeon
-
-# Wi-Fi: Intel
-intel/iwlwifi
-intel/ibt-*.sfi.zst
-intel/ibt-*.ddc.zst
-intel/ibt-*.iml.sfi.zst
-intel/ibt-hw-*.bseq.zst
-iwlwifi-*.ucode.zst
-
-# Wi-Fi: Qualcomm/Atheros, MediaTek, Realtek, Broadcom, Marvell, TI
-ath10k
-ath11k
-ath3k-1.fw.zst
-ath6k
-ath9k_htc
-ar3k
-qca
-carl9170-1.fw.zst
-ar9170-*.fw.zst
-ar9271.fw.zst
-htc_*.fw.zst
-wil6210.brd.zst
-wil6210.fw.zst
-mediatek
-mt7601u.bin.zst
-mt7650.bin.zst
-mt7662*.bin.zst
-rtw88
-rtw89
-rtlwifi
-rtl_nic
-rtl_bt
-brcm
-
-# Ethernet: Intel, Realtek, Broadcom, Aquantia, QLogic
-bnx2x
-tigon
-
-# Audio DSPs used by Intel laptops (SOF) and Cirrus codecs
-intel/sof
-intel/sof-tplg
-intel/sof-ipc4
-intel/sof-ipc4-tplg
-intel/avs
-intel/catpt
-intel/dsp_fw_*.bin.zst
-intel/fw_sst_*.bin.zst
-intel/IntcSST2.bin.zst
-cirrus
-LENOVO
+# List extra files here that the rules above would remove, for example a
+# blob a driver loads without declaring it. Rules are shell globs matched
+# against paths relative to /usr/lib/firmware, with or without the .zst
+# suffix. A rule that names a directory keeps that whole directory, e.g.
+#   amdgpu
+#   intel/ice/ddp/ice.pkg
+#
+# A copy in /etc/void/firmware-keep, if present, replaces this file.

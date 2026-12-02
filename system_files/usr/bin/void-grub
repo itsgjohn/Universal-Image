@@ -71,6 +71,12 @@ if [ -r "$ROOT/$STATE_DIR/kernel-args" ]; then
     ARGS=$(tr '\n' ' ' < "$ROOT/$STATE_DIR/kernel-args" |
         sed -e 's/^ *//' -e 's/ *$//')
 fi
+# Reboot 10 s after a kernel panic (unless the machine sets panic= itself):
+# boot counting needs a failed boot to end in a reboot, not a hang.
+case " $ARGS " in
+    *" panic="*) ;;
+    *) ARGS="${ARGS:+$ARGS }panic=10" ;;
+esac
 
 # Bootable deployments, newest first, as "<id> <kernel version>" lines.
 ENTRIES=
@@ -112,6 +118,40 @@ emit() {
     printf 'serial --speed=115200\n'
     printf 'terminal_input console serial\n'
     printf 'terminal_output console serial\n'
+    emit_bootcount
+}
+
+# Boot counting (see common.sh). The grubenv block sits next to this file on
+# the ESP. While a trial is set, every boot takes one try (GRUB has no
+# arithmetic, hence the if chain) and saves the count before booting the
+# trial; with no tries left it boots void_good. Without a trial, or without
+# the block, this changes nothing.
+emit_bootcount() {
+    cat <<'EOF'
+
+if [ -s "$prefix/grubenv" ]; then
+    load_env -f "$prefix/grubenv" void_trial void_tries void_good
+fi
+if [ -n "$void_trial" ]; then
+    if [ "$void_tries" = 3 ]; then
+        set void_tries=2
+        set default="void-$void_trial"
+    elif [ "$void_tries" = 2 ]; then
+        set void_tries=1
+        set default="void-$void_trial"
+    elif [ "$void_tries" = 1 ]; then
+        set void_tries=0
+        set default="void-$void_trial"
+    else
+        set void_tries=0
+        if [ -n "$void_good" ]; then
+            set default="void-$void_good"
+        fi
+    fi
+    save_env -f "$prefix/grubenv" void_tries
+    echo "void: trial $void_trial, tries left $void_tries, booting $default"
+fi
+EOF
     printf '%s' "$ENTRIES" | while read -r id kver; do
         dir=/$DEPLOY_PARENT/$id
         printf '\nmenuentry "Void (%s)" --id void-%s {\n' "$id" "$id"

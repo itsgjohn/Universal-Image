@@ -1,6 +1,8 @@
 #!/bin/sh
-# /etc is mounted read-only, but NetworkManager needs to write resolv.conf.
-# Put a writable file from the /run tmpfs on top of the image's copy.
+# The image's /etc/resolv.conf is a symlink to NetworkManager's file in /run,
+# which has to exist before anything reads it. (A bind mount does not work:
+# NetworkManager replaces the file, and the mount keeps showing the old one.)
+# The mount below only serves a system where resolv.conf is a regular file.
 
 [ -n "$IS_CONTAINER" ] && return 0
 

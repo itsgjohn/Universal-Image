@@ -6,6 +6,7 @@
 # user's keep lists (void-localize), makes the subvolume read-only, rewrites grub.cfg on the ESP and only then records the
 # new deployment as current. If any step fails, the half-made deployment is
 # deleted and grub.cfg and current are left as they were.
+# Then the new deployment boots on trial (boot counting, see common.sh).
 # After a successful update old deployments are deleted (KEEP_DEPLOYMENTS in
 # common.sh); a failure there is only a warning.
 # /var and /home are never rolled back.
@@ -14,11 +15,11 @@ set -eu
 
 SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 if [ -r "$SELF_DIR/lib/common.sh" ]; then
-    LIB_DIR=$SELF_DIR/lib; SHARE_DIR=$SELF_DIR
+    LIB_DIR=$SELF_DIR/lib
 elif [ -r "$SELF_DIR/../lib/void/common.sh" ]; then
-    LIB_DIR=$SELF_DIR/../lib/void; SHARE_DIR=$SELF_DIR/../share/void
+    LIB_DIR=$SELF_DIR/../lib/void
 else
-    LIB_DIR=/usr/local/lib/void; SHARE_DIR=/usr/local/share/void
+    LIB_DIR=/usr/local/lib/void
 fi
 # shellcheck source-path=SCRIPTDIR source=../lib/void/common.sh
 . "$LIB_DIR/common.sh"
@@ -126,10 +127,12 @@ for f in etc/machine-id etc/hostname etc/hosts etc/localtime; do
     cp -a "$src" "$NEW_DIR/$f"
 done
 
+# The new deployment's own firmware map, modules and keep list decide; the
+# record of seen hardware and the log go to the live /var (@var), because the
+# new deployment's /var is hidden under @var once it boots.
 if [ -x "$SELF_DIR/void-prune-firmware" ]; then
     log "pruning firmware"
-    VOID_FIRMWARE_KEEP=${VOID_FIRMWARE_KEEP:-$SHARE_DIR/firmware-keep} \
-        "$SELF_DIR/void-prune-firmware" "$NEW_DIR" ||
+    "$SELF_DIR/void-prune-firmware" --state-root / "$NEW_DIR" ||
         warn "firmware pruning reported errors"
 fi
 
@@ -157,9 +160,27 @@ DONE=yes
 log "deployment $NEW_ID is now the default"
 log "previous deployment: $CURRENT (void-rollback -t $CURRENT)"
 
+# Boot counting: the new deployment boots on trial. If it fails to boot three
+# times, GRUB boots the fallback and void-boot-ok makes it the default again.
+# The fallback is the deployment that was current, unless an earlier trial
+# was never confirmed: then its fallback stays, as it is known to boot.
+GOOD=$CURRENT
+if [ -n "$(bootenv_get "$ESP" void_trial)" ]; then
+    old_good=$(bootenv_get "$ESP" void_good)
+    if [ -n "$old_good" ] && [ -d "$TOP/$DEPLOY_PARENT/$old_good" ]; then
+        GOOD=$old_good
+    fi
+fi
+if trial_start "$ESP" "$NEW_ID" "$GOOD"; then
+    log "boot counting: $NEW_ID on trial, falls back to $GOOD after 3 failed boots"
+else
+    warn "could not start boot counting; a failed boot will not fall back by itself"
+fi
+sync
+
 # The update is committed. Only now delete old deployments, and never let a
 # problem here turn a successful update into a failed one.
-if ! OLD_IDS=$(prune_list "$TOP"); then
+if ! OLD_IDS=$(prune_list "$TOP" "$ESP"); then
     warn "old deployments were not pruned"
 elif [ -n "$OLD_IDS" ]; then
     # shellcheck disable=SC2086  # one ID per word

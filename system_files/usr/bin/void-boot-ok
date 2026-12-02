@@ -1,0 +1,115 @@
+#!/bin/sh
+# Boot counting, the part that runs after boot (started once per boot by the
+# runit service void-boot-ok). See common.sh for the variables.
+#
+# - Booted the trial deployment: wait until a Mango process has stayed up for
+#   60 seconds, then end the trial. The deployment is now known to work.
+# - Booted the fallback because the trial used up its tries: make the fallback
+#   the default again (current and grub.cfg), end the trial and leave a note
+#   in /var/lib/void/boot-failed, which void-session shows once. The failed
+#   deployment is kept, so it can be tried again with void-rollback.
+# - Anything else: nothing to do.
+
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=../lib/void/common.sh
+if [ -r "$SELF_DIR/lib/common.sh" ]; then
+    . "$SELF_DIR/lib/common.sh"
+elif [ -r "$SELF_DIR/../lib/void/common.sh" ]; then
+    . "$SELF_DIR/../lib/void/common.sh"
+else
+    . /usr/local/lib/void/common.sh
+fi
+
+case ${1:-} in
+    -h|--help)
+        echo "usage: void-boot-ok   (run by the void-boot-ok service at boot)"
+        exit 0 ;;
+    '') ;;
+    *) die "unknown option: $1" ;;
+esac
+
+# How long Mango must stay up, and how often to look (seconds).
+UP_FOR=60
+POLL=5
+
+need_root
+require_cmds findmnt blkid lsblk mount umount pgrep mktemp
+
+WORK=$(mktemp -d /tmp/void-boot-ok.XXXXXX)
+cleanup() {
+    rc=$?
+    close_system || warn "could not unmount everything under $WORK"
+    remove_work "$WORK" || true
+    exit "$rc"
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+open_system "$WORK"
+TRIAL=$(bootenv_get "$ESP" void_trial)
+if [ -z "$TRIAL" ]; then
+    log "no boot-counting trial"
+    exit 0
+fi
+TRIES=$(bootenv_get "$ESP" void_tries)
+GOOD=$(bootenv_get "$ESP" void_good)
+BOOTED=$(booted_deployment) || die "could not tell which deployment is running"
+log "trial $TRIAL, tries left ${TRIES:-?}, fallback ${GOOD:-?}, running $BOOTED"
+
+# --- The trial failed and GRUB booted the fallback -------------------------
+if [ "$BOOTED" = "$GOOD" ] && [ "$TRIES" = 0 ] && [ "$TRIAL" != "$GOOD" ]; then
+    log "deployment $TRIAL failed to boot; making $GOOD the default again"
+    # Until the trial is cleared GRUB keeps booting the fallback, so if a step
+    # here fails, the next boot simply tries again.
+    "$SELF_DIR/void-grub" --root "$TOP" --uuid "$ROOT_UUID" --id "$GOOD" \
+        --write "$ESP/grub/grub.cfg" ||
+        die "could not write grub.cfg"
+    write_current "$TOP" "$GOOD" || die "could not record $GOOD as the default"
+    note=$TOP/$STATE_DIR/boot-failed
+    if ! {
+        printf 'failed=%s\n' "$TRIAL"
+        printf 'good=%s\n' "$GOOD"
+        printf 'date=%s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')"
+    } > "$note.new" || ! chmod 0644 "$note.new" || ! mv -f "$note.new" "$note"; then
+        warn "could not write $note"
+    fi
+    trial_clear "$ESP" || die "could not end the trial"
+    sync
+    log "fell back to $GOOD; $TRIAL is kept (void-rollback -t $TRIAL to try it again)"
+    exit 0
+fi
+
+if [ "$BOOTED" != "$TRIAL" ]; then
+    log "not running the trial deployment; nothing to do"
+    exit 0
+fi
+
+# --- Running the trial: confirm it once Mango stays up ---------------------
+# The ESP is not held mounted while waiting, which can take any time.
+close_system || die "could not unmount under $WORK"
+log "waiting for Mango to run for ${UP_FOR}s"
+pid=
+up=0
+while [ "$up" -lt "$UP_FOR" ]; do
+    sleep "$POLL"
+    now=$(pgrep -xo mango 2>/dev/null) || now=
+    if [ -n "$now" ] && [ "$now" = "$pid" ]; then
+        up=$((up + POLL))
+    else
+        pid=$now
+        up=0
+    fi
+done
+
+open_system "$WORK"
+if [ "$(bootenv_get "$ESP" void_trial)" != "$BOOTED" ]; then
+    log "the trial changed while waiting; nothing to do"
+    exit 0
+fi
+trial_clear "$ESP" || die "could not end the trial"
+# An old note about an earlier failed trial is out of date now.
+rm -f "$TOP/$STATE_DIR/boot-failed"
+sync
+log "deployment $BOOTED boots and runs Mango: trial ended, it is now known good"

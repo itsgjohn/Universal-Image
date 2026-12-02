@@ -1,0 +1,9 @@
+#!/bin/sh
+# Set up zram swap once, then idle so runit does not restart the service.
+exec 2>&1
+# shellcheck disable=SC1091
+. /usr/lib/void/zram.sh
+zram_setup
+while :; do
+    sleep 86400
+done

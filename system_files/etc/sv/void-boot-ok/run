@@ -1,0 +1,14 @@
+#!/bin/sh
+# Boot counting: confirm a trial deployment or finish a fallback once per
+# boot (void-boot-ok), then idle so runit does not run it again.
+log=/var/log/void-boot-ok.log
+# Keep the log small: only the last 200 lines survive a boot.
+if [ -f "$log" ]; then
+    tail -n 200 "$log" > "$log.new" && mv -f "$log.new" "$log"
+fi
+exec >>"$log" 2>&1
+echo "--- $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+/usr/bin/void-boot-ok || echo "void-boot-ok failed (exit $?)"
+while :; do
+    sleep 86400
+done

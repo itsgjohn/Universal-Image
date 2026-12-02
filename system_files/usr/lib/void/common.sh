@@ -34,7 +34,13 @@ STATE_DIR=${STATE_DIR:-@var/lib/void}
 
 # Extra kernel arguments for every GRUB entry. A machine replaces them with
 # one line in $STATE_DIR/kernel-args (for example a serial console).
+# void-grub always adds panic=10 unless the line sets panic= itself: a kernel
+# that hangs on a panic never reboots, so boot counting could not fall back.
 KERNEL_ARGS=${KERNEL_ARGS:-quiet}
+
+# GRUB environment block for boot counting, relative to the ESP. GRUB can
+# write to it at boot (save_env) only because it is on FAT, not on Btrfs.
+GRUBENV=${GRUBENV:-grub/grubenv}
 
 # For the Installer and for tests only. When set, the tools use these
 # instead of finding and mounting the real ones:
@@ -167,8 +173,59 @@ deployment_kernel() {
 # Deleting old deployments
 # ---------------------------------------------------------------------------
 
-# prune_list <top>: the IDs pruning would delete, one per line, newest first.
-# The default and the running deployment are never listed. Fails without
+# ---------------------------------------------------------------------------
+# Boot counting
+#
+# After an update the new deployment boots "on trial": the grub.cfg header
+# (see void-grub) counts void_tries down 3 -> 2 -> 1 -> 0 at each boot and
+# boots void_trial while tries are left, then void_good. void-boot-ok clears
+# the trial once Mango has run for a minute, or, after a fallback, makes
+# void_good the default again. Variables in $ESP/$GRUBENV:
+#   void_trial  the deployment on trial
+#   void_tries  boots left: 3, 2, 1, 0
+#   void_good   the deployment to fall back to
+# ---------------------------------------------------------------------------
+
+# editenv_cmd: the grub-editenv command (grub2-editenv on Fedora).
+editenv_cmd() {
+    for _c in grub-editenv grub2-editenv; do
+        if command -v "$_c" >/dev/null 2>&1; then
+            printf '%s\n' "$_c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# bootenv_get <esp> <name>: one variable from the environment block. Prints
+# nothing if it is unset or there is no block. The block is plain text
+# ("name=value" lines padded with "#"), so it is read without grub-editenv.
+bootenv_get() {
+    [ -r "$1/$GRUBENV" ] || return 0
+    sed -n "s/^$2=//p" "$1/$GRUBENV" | head -n 1
+}
+
+# trial_start <esp> <trial id> <good id>: boot <trial id> on trial, falling
+# back to <good id> after three failed boots. Creates the block if missing.
+trial_start() {
+    _ed=$(editenv_cmd) || { warn "grub-editenv not found"; return 1; }
+    mkdir -p "$(dirname -- "$1/$GRUBENV")" || return 1
+    if [ ! -f "$1/$GRUBENV" ]; then
+        "$_ed" "$1/$GRUBENV" create || return 1
+    fi
+    "$_ed" "$1/$GRUBENV" set "void_trial=$2" void_tries=3 "void_good=$3"
+}
+
+# trial_clear <esp>: end any trial. GRUB then boots the plain default.
+trial_clear() {
+    [ -f "$1/$GRUBENV" ] || return 0
+    _ed=$(editenv_cmd) || { warn "grub-editenv not found"; return 1; }
+    "$_ed" "$1/$GRUBENV" unset void_trial void_tries void_good
+}
+
+# prune_list <top> [esp]: the IDs pruning would delete, one per line, newest
+# first. The default and the running deployment are never listed; with <esp>,
+# neither are the trial and the fallback of an active trial. Fails without
 # listing anything if KEEP_DEPLOYMENTS is not a number or the default is
 # unknown or missing, because then nothing is safe to delete.
 prune_list() {
@@ -186,18 +243,24 @@ prune_list() {
         return 1
     }
     _running=$(booted_deployment) || _running=
+    _trial=
+    _good=
+    if [ -n "${2:-}" ]; then
+        _trial=$(bootenv_get "$2" void_trial)
+        [ -z "$_trial" ] || _good=$(bootenv_get "$2" void_good)
+    fi
     _all=$(list_deployments_in "$1")
 
     # Count the protected ones first: an older default or running deployment
     # takes one of the places even though it sorts after newer ones.
     _kept=0
     for _d in $_all; do
-        if [ "$_d" = "$_default" ] || [ "$_d" = "$_running" ]; then
+        if _protected "$_d"; then
             _kept=$((_kept + 1))
         fi
     done
     for _d in $_all; do
-        if [ "$_d" = "$_default" ] || [ "$_d" = "$_running" ]; then
+        if _protected "$_d"; then
             continue
         fi
         if [ "$_kept" -lt "$KEEP_DEPLOYMENTS" ]; then
@@ -206,6 +269,14 @@ prune_list() {
             printf '%s\n' "$_d"
         fi
     done
+}
+
+# _protected <id>: for prune_list, which sets the names it compares with.
+_protected() {
+    for _p in "$_default" "$_running" "$_trial" "$_good"; do
+        [ -z "$_p" ] || [ "$_p" != "$1" ] || return 0
+    done
+    return 1
 }
 
 # delete_deployment <top> <id>: delete the subvolume deploy/<id>. It does not

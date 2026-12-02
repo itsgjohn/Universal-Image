@@ -25,14 +25,22 @@ cleanup
 buildah from --name "$ctr" "$base" >/dev/null
 buildah copy "$ctr" "$repo/build_files" /ctx >/dev/null
 buildah copy "$ctr" "$repo/system_files" /ctx/system_files >/dev/null
+# The Universal repository is very slow. Packages fetched beforehand into
+# $cache go into the build container's xbps cache, so xbps skips the download
+# (it still checks each file's hash and signature). build.sh empties the cache.
+cache=${VOID_PKG_CACHE:-/work/vm/cache}
+for pkg in "$cache"/*.xbps "$cache"/*.xbps.sig2; do
+    [ -f "$pkg" ] || continue
+    buildah copy "$ctr" "$pkg" /var/cache/xbps/ >/dev/null
+done
 buildah run "$ctr" -- sh -c '/ctx/build.sh && /ctx/info.sh'
-buildah copy "$ctr" "$repo/system_files/usr/share/factory/resolv.conf" \
-    /etc/resolv.conf >/dev/null
 buildah run "$ctr" -- sh -c 'test -x /usr/bin/noctalia \
     && test -x /usr/bin/mango \
     && ! ldd /usr/bin/noctalia | grep -q "not found"'
 # The Containerfile only bind-mounts /ctx; remove the copy made above.
 buildah run "$ctr" -- rm -rf /ctx
+# Last, as in the Containerfile: copy the directory so the symlink arrives.
+buildah copy "$ctr" "$repo/system_files/usr/share/factory/etc" /etc >/dev/null
 buildah commit "$ctr" "$image" >/dev/null
 
 echo "built $image"

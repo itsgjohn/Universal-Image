@@ -20,8 +20,15 @@ echo "==> Setting permissions on system files"
 chmod 0755 /usr/bin/acct /usr/bin/hudo /usr/bin/void-session
 chmod 0755 /usr/bin/void-update /usr/bin/void-rollback /usr/bin/void-grub \
     /usr/bin/void-prune /usr/bin/void-prune-firmware /usr/bin/void-localize \
-    /usr/lib/void/oci-fetch.sh
-chmod 0644 /usr/lib/void/common.sh /usr/share/void/firmware-keep
+    /usr/bin/void-boot-ok /usr/bin/void-automount /usr/lib/void/oci-fetch.sh
+chmod 0755 /etc/sv/zram/run /etc/sv/zram/finish
+chmod 0755 /etc/sv/void-boot-ok/run /etc/sv/void-boot-ok/finish
+chmod 0644 /usr/lib/void/common.sh /usr/lib/void/zram.sh /usr/share/void/firmware-keep
+require test -f /usr/lib/void/zram.sh
+require test -x /etc/sv/zram/run
+require test -x /usr/bin/void-boot-ok
+require test -x /usr/bin/void-automount
+require test -x /etc/sv/void-boot-ok/run
 chmod 0400 /etc/doas.conf
 
 echo "==> Runit: keep the root read-only"
@@ -211,6 +218,7 @@ done
 require test -r /usr/lib/void/common.sh
 require test -x /usr/lib/void/oci-fetch.sh
 require test -s /usr/share/void/firmware-keep
+require test -s /usr/share/void/firmware-map
 require test -x /usr/bin/fish
 require test -x /usr/bin/dbus-run-session
 require test -x /usr/bin/pipewire

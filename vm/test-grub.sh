@@ -14,7 +14,8 @@
 # dash (on Fedora /bin/sh is bash, which would hide bashisms).
 #
 # "ok" only echoes and cannot fail, so "A && ok || bad" is a safe if/else.
-# shellcheck disable=SC2015
+# Single quotes keep GRUB and child-shell variables literal on purpose.
+# shellcheck disable=SC2015,SC2016
 set -u
 
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -75,11 +76,11 @@ expect "entry ID for 20261201" "$cfg" 'menuentry "Void (20261201)" --id void-202
 expect "entry ID for 20260101" "$cfg" 'menuentry "Void (20260101)" --id void-20260101 {'
 reject "unbootable 20260601 left out" "$cfg" "20260601"
 expect "20261201 boots its newest kernel" "$cfg" \
-    "    linux /deploy/20261201/boot/vmlinuz-6.12.10_1 root=UUID=$uuid rootflags=subvol=deploy/20261201,ro rootfstype=btrfs ro console=tty0 console=ttyS0,115200"
+    "    linux /deploy/20261201/boot/vmlinuz-6.12.10_1 root=UUID=$uuid rootflags=subvol=deploy/20261201,ro rootfstype=btrfs ro console=tty0 console=ttyS0,115200 panic=10"
 expect "20261201 initramfs matches" "$cfg" \
     "    initrd /deploy/20261201/boot/initramfs-6.12.10_1.img"
 expect "20260101 boots its own kernel" "$cfg" \
-    "    linux /deploy/20260101/boot/vmlinuz-6.1.0_1 root=UUID=$uuid rootflags=subvol=deploy/20260101,ro rootfstype=btrfs ro console=tty0 console=ttyS0,115200"
+    "    linux /deploy/20260101/boot/vmlinuz-6.1.0_1 root=UUID=$uuid rootflags=subvol=deploy/20260101,ro rootfstype=btrfs ro console=tty0 console=ttyS0,115200 panic=10"
 expect "20260101 initramfs matches" "$cfg" \
     "    initrd /deploy/20260101/boot/initramfs-6.1.0_1.img"
 expect "search by UUID" "$cfg" "    search --no-floppy --fs-uuid --set=root $uuid"
@@ -93,7 +94,34 @@ syntax "$t/out.cfg" "(--id)"
 expect "--id sets default" "$t/out.cfg" "set default=void-20261201"
 expect "fallback after --id" "$t/out.cfg" 'set fallback="1"'
 expect "default kernel args" "$t/out.cfg" \
-    "    linux /deploy/20261201/boot/vmlinuz-6.12.10_1 root=UUID=$uuid rootflags=subvol=deploy/20261201,ro rootfstype=btrfs ro quiet"
+    "    linux /deploy/20261201/boot/vmlinuz-6.12.10_1 root=UUID=$uuid rootflags=subvol=deploy/20261201,ro rootfstype=btrfs ro quiet panic=10"
+# A machine's own panic= wins; void-grub adds no second one.
+printf 'quiet panic=0\n' > "$t/top/@var/lib/void/kernel-args"
+$sh "$bin/void-grub" --root "$t/top" --uuid "$uuid" --id 20261201 > "$t/panic.cfg" 2>/dev/null
+expect "machine panic= kept" "$t/panic.cfg" \
+    "    linux /deploy/20261201/boot/vmlinuz-6.12.10_1 root=UUID=$uuid rootflags=subvol=deploy/20261201,ro rootfstype=btrfs ro quiet panic=0"
+rm "$t/top/@var/lib/void/kernel-args"
+
+# --- void-grub: boot-counting header ------------------------------------------
+# The header follows "set default" so it can override it; GRUB has no
+# arithmetic, so the tries count down by an if chain.
+expect "header loads only our variables" "$t/out.cfg" \
+    '    load_env -f "$prefix/grubenv" void_trial void_tries void_good'
+expect "header checks for the block" "$t/out.cfg" 'if [ -s "$prefix/grubenv" ]; then'
+expect "header saves the count" "$t/out.cfg" '    save_env -f "$prefix/grubenv" void_tries'
+expect "header falls back to void_good" "$t/out.cfg" '            set default="void-$void_good"'
+chain=$(sed -n '/^if \[ -n "$void_trial" \]/,/^fi$/p' "$t/out.cfg" |
+    sed -n 's/^ *\(if\|elif\) \[ "$void_tries" = \([0-9]\) \]; then$/\2/p; s/^ *set void_tries=\([0-9]\)$/>\1/p' |
+    tr '\n' ' ')
+[ "$chain" = "3 >2 2 >1 1 >0 >0 " ] && ok "tries chain 3>2>1>0, then 0" ||
+    { bad "tries chain 3>2>1>0, then 0"; echo "  got: $chain"; }
+d=$(grep -n '^set default=' "$t/out.cfg" | cut -d: -f1)
+h=$(grep -n '^if \[ -n "$void_trial" \]' "$t/out.cfg" | cut -d: -f1)
+m=$(grep -n '^menuentry' "$t/out.cfg" | head -n 1 | cut -d: -f1)
+[ -n "$d" ] && [ -n "$h" ] && [ -n "$m" ] && [ "$d" -lt "$h" ] && [ "$h" -lt "$m" ] &&
+    ok "header after set default, before the entries" ||
+    bad "header after set default, before the entries"
+
 if $sh "$bin/void-grub" --root "$t/top" --uuid "$uuid" --id 20260601 >/dev/null 2>&1; then
     bad "--id of an unbootable deployment is refused"
 else
@@ -147,6 +175,56 @@ if printf 'x\n' | $sh "$bin/void-rollback" > "$t/rb" 2>&1; then
 else
     ok "interactive junk is refused"
 fi
+
+# --- boot-counting block (grubenv) on the ESP --------------------------------
+lib=$repo/system_files/usr/lib/void/common.sh
+env=$t/esp/grub/grubenv
+ed=$(command -v grub-editenv || command -v grub2-editenv)
+if [ -z "$ed" ]; then
+    bad "grub-editenv installed (needed for the boot-counting tests)"
+fi
+$sh "$bin/void-grub" --root "$t/top" --uuid "$uuid" --id 20261201 > "$t/notrial.cfg" 2>/dev/null
+$sh -c '. "$1"; trial_start "$2" 20261201 20260101' sh "$lib" "$t/esp" &&
+    ok "trial_start creates the block" || bad "trial_start creates the block"
+[ "$(wc -c < "$env")" -eq 1024 ] && ok "block is 1024 bytes (GRUB save_env needs that)" ||
+    bad "block is 1024 bytes (GRUB save_env needs that)"
+"$ed" "$env" list > "$t/envlist" 2>&1
+expect "void_trial set" "$t/envlist" "void_trial=20261201"
+expect "void_tries = 3" "$t/envlist" "void_tries=3"
+expect "void_good set" "$t/envlist" "void_good=20260101"
+v=$($sh -c '. "$1"; bootenv_get "$2" void_good' sh "$lib" "$t/esp")
+[ "$v" = 20260101 ] && ok "bootenv_get reads void_good" || bad "bootenv_get reads void_good ($v)"
+v=$($sh -c '. "$1"; bootenv_get "$2" void_nothing' sh "$lib" "$t/esp")
+[ -z "$v" ] && ok "bootenv_get: unset is empty" || bad "bootenv_get: unset is empty"
+$sh "$bin/void-grub" --root "$t/top" --uuid "$uuid" --id 20261201 > "$t/trial.cfg" 2>/dev/null
+cmp -s "$t/notrial.cfg" "$t/trial.cfg" && ok "grub.cfg does not depend on the trial" ||
+    bad "grub.cfg does not depend on the trial"
+
+# Pruning keeps the trial and its fallback. Five deployments, KEEP 1: the
+# default (20261201) is the trial, the fallback 20260101 is the oldest.
+kernel 20260201 6.1.0_1
+kernel 20260301 6.1.0_1
+printf '20261201\n' > "$t/top/@var/lib/void/current"
+pl=$(KEEP_DEPLOYMENTS=1 $sh -c '. "$1"; prune_list "$2" "$3"' sh "$lib" "$t/top" "$t/esp" | tr '\n' ' ')
+[ "$pl" = "20260601 20260301 20260201 " ] && ok "prune keeps trial and fallback" ||
+    { bad "prune keeps trial and fallback"; echo "  got: $pl"; }
+pl=$(KEEP_DEPLOYMENTS=1 $sh -c '. "$1"; prune_list "$2"' sh "$lib" "$t/top" | tr '\n' ' ')
+[ "$pl" = "20260601 20260301 20260201 20260101 " ] && ok "without the ESP only the default is kept" ||
+    { bad "without the ESP only the default is kept"; echo "  got: $pl"; }
+
+# A rollback ends the trial, also a rollback to the trial itself.
+$sh "$bin/void-rollback" -t 20261201 > "$t/rb" 2>&1
+grep -q "ended the boot-counting trial of 20261201" "$t/rb" && ok "rollback to the trial ends it" ||
+    { bad "rollback to the trial ends it"; cat "$t/rb"; }
+$sh -c '. "$1"; trial_start "$2" 20261201 20260101' sh "$lib" "$t/esp"
+$sh "$bin/void-rollback" -t 20260301 > "$t/rb" 2>&1 && ok "rollback with a trial active" ||
+    { bad "rollback with a trial active"; cat "$t/rb"; }
+"$ed" "$env" list > "$t/envlist" 2>&1
+reject "rollback cleared void_trial" "$t/envlist" "void_trial"
+reject "rollback cleared void_good" "$t/envlist" "void_good"
+[ "$(wc -c < "$env")" -eq 1024 ] && ok "block still 1024 bytes" || bad "block still 1024 bytes"
+$sh -c '. "$1"; trial_clear "$2"' sh "$lib" "$t/esp" && ok "trial_clear without a trial" ||
+    bad "trial_clear without a trial"
 
 ls -d /tmp/void-rollback.* >/dev/null 2>&1 && bad "work directories removed" ||
     ok "work directories removed"

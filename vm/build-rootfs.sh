@@ -22,6 +22,7 @@ buildah copy vm-rootfs "$repo/vm/agetty-tty1.conf" /etc/sv/agetty-tty1/conf
 buildah copy vm-rootfs "$repo/vm/agetty-serial.conf" /etc/sv/agetty-serial/conf
 
 buildah copy vm-rootfs "$repo/vm/check-tools.sh" /usr/share/void-test/check-tools.sh
+buildah copy vm-rootfs "$repo/vm/bootcount-vm.sh" /usr/share/void-test/bootcount-vm.sh
 
 # Single-quoted so the shell inside the container expands "$1".
 # shellcheck disable=SC2016

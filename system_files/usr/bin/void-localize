@@ -17,7 +17,8 @@
 #               font packages removed
 #   settings    KEY=value lines (VOID_LOCALE, VOID_EXTRA_LOCALES,
 #               VOID_KEYMAP, VOID_XKB_LAYOUT, VOID_XKB_VARIANT,
-#               VOID_XKB_OPTIONS); parsed, never executed
+#               VOID_XKB_OPTIONS); parsed, never executed. The XKB values go
+#               into /etc/mango/config.conf and /etc/void/xkb.env
 #   fonts.conf  fontconfig file, installed as /etc/fonts/local.conf
 # The three lists hold one entry per line, "#" comments and blank lines
 # ignored. A missing or empty list leaves that category alone.
@@ -468,7 +469,47 @@ set_console_keymap() {
     fi
 }
 
-# void-session reads this file and exports the variables before Mango starts.
+# set_mango_xkb: write the keyboard layouts into the deployment's system Mango
+# config. Settings there beat the XKB_DEFAULT_* variables, and the image's
+# file names a layout, so the variables alone would be ignored. Only keys that
+# have a value are replaced. A user's own ~/.config/mango/config.conf
+# replaces this whole file.
+set_mango_xkb() {
+    conf=$R/etc/mango/config.conf
+    [ -f "$conf" ] || return 0
+    # The values are limited to safe characters by read_settings. They reach
+    # awk through the environment, which takes them literally.
+    if L=$VOID_XKB_LAYOUT V=$VOID_XKB_VARIANT O=$VOID_XKB_OPTIONS awk '
+        BEGIN {
+            value["xkb_rules_layout"] = ENVIRON["L"]
+            value["xkb_rules_variant"] = ENVIRON["V"]
+            value["xkb_rules_options"] = ENVIRON["O"]
+        }
+        {
+            key = $0
+            sub(/^[ \t]*/, "", key)
+            sub(/[ \t]*=.*/, "", key)
+            if (value[key] == "")
+                print
+        }
+        END {
+            n = split("layout variant options", name, " ")
+            for (i = 1; i <= n; i++) {
+                key = "xkb_rules_" name[i]
+                if (value[key] != "")
+                    print key "=" value[key]
+            }
+        }' "$conf" > "$WORK/mango.conf" &&
+        install_file "$WORK/mango.conf" "$conf"; then
+        log "mango config: keyboard layouts set"
+    else
+        fail "could not write $conf"
+    fi
+}
+
+# The Mango config gets the layouts, and so does this file, which void-session
+# exports for anything that reads the XKB variables (such as a user's own
+# Mango config without layout lines).
 write_xkb_env() {
     [ -n "$VOID_XKB_LAYOUT$VOID_XKB_VARIANT$VOID_XKB_OPTIONS" ] || return 0
     {
@@ -484,6 +525,7 @@ write_xkb_env() {
     else
         fail "could not write $R/etc/void/xkb.env"
     fi
+    set_mango_xkb
 }
 
 # ---------------------------------------------------------------------------

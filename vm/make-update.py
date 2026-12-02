@@ -3,7 +3,8 @@
 The update image is rootfs.tar (test-A) with a different build marker
 (test-B), minus usr/lib/firmware, usr/lib/llvm and every regular file over
 4 MiB outside /boot, the kernel modules, libc, libcrypto and language data
-(desktop and media libraries, big tools), so it stays small: the update
+(desktop and media libraries, big tools), and translations other than the few
+in LANGUAGES, so it stays small: the update
 unpacks about three times inside the VM and the whole test must fit the 10 GB
 disk cap. The VM still boots it to a serial login; the desktop is not part of
 the update test. It is one gzip-compressed layer, built by streaming, so the
@@ -15,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 
@@ -26,12 +28,31 @@ OUT = os.path.join(VM, "update-B.tar")
 LAYER_TMP = os.path.join(VM, "update-layer.tmp")
 MARKER = "./usr/share/void/build-id"
 DROP = ("./usr/lib/firmware", "./usr/lib/llvm")
+# A small firmware sample survives so the update's void-prune-firmware run has
+# something to decide on: amd-ucode (CPU), rtl_bt (USB-claimed, always kept)
+# and radeon (PCI-only GPU, removed when the machine has no such GPU).
+KEEP_FW = ("./usr/lib/firmware/amd-ucode", "./usr/lib/firmware/rtl_bt",
+           "./usr/lib/firmware/radeon")
 # libc and libcrypto are over 4 MiB but every program needs them. Language
 # data is kept whole: the update test prunes and compiles it.
 KEEP_BIG = ("./boot/", "./usr/lib/modules/", "./usr/lib/libc.so.6",
             "./usr/lib/libcrypto.so.3", "./usr/lib/locale/",
             "./usr/share/locale/", "./usr/share/i18n/")
 BIG = 4 << 20
+# Translations kept: the ones the test keeps (de, fr), English, and Spanish,
+# which the update has to prune.
+LANGUAGES = {"de", "en", "es", "fr"}
+LOCALE_DIR = "./usr/share/locale/"
+
+
+def dropped_translation(name, member):
+    """True for a language directory under LOCALE_DIR that is not wanted."""
+    if not name.startswith(LOCALE_DIR):
+        return False
+    top, slash, _ = name[len(LOCALE_DIR):].partition("/")
+    if not slash and not member.isdir():
+        return False
+    return re.split(r"[_.@]", top)[0] not in LANGUAGES
 
 
 class Hashing:
@@ -74,7 +95,9 @@ with open(LAYER_TMP, "wb") as raw:
     with src_tar as src:
         for m in src:
             name = m.name if m.name.startswith("./") else "./" + m.name
-            if name.startswith(DROP):
+            if (name.startswith(DROP) and name != "./usr/lib/firmware"
+                    and not name.startswith(KEEP_FW)) \
+                    or dropped_translation(name, m):
                 continue
             if m.isreg() and m.size > BIG and not name.startswith(KEEP_BIG) \
                     and name != MARKER:

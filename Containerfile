@@ -10,9 +10,12 @@ RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
     --mount=type=tmpfs,dst=/tmp \
     /ctx/build.sh && /ctx/info.sh
 
-COPY --from=ctx /system_files/usr/share/factory/resolv.conf /etc/resolv.conf
-
 # Fail the build if the desktop apps or a runtime library are missing.
 RUN test -x /usr/bin/noctalia \
     && test -x /usr/bin/mango \
     && ! ldd /usr/bin/noctalia | grep -q "not found"
+
+# /etc/resolv.conf becomes a symlink to NetworkManager's file under /run. The
+# directory is copied so that the link itself arrives, and it is done last,
+# because RUN steps mount over /etc/resolv.conf.
+COPY --from=ctx /system_files/usr/share/factory/etc/ /etc/

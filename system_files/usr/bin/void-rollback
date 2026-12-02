@@ -3,7 +3,7 @@
 #
 # Rewrites grub.cfg so "set default" names the chosen deployment, then records
 # it in @var/lib/void/current. It boots from the next reboot on and stays the
-# default until the next update or rollback.
+# default until the next update or rollback. Ends any boot-counting trial.
 # No data rollback: /var and /home are never rolled back.
 
 set -eu
@@ -111,8 +111,23 @@ printf '%s\n' "$IDS" | grep -qx "$TARGET" || die "deployment not found: $TARGET"
 deployment_kernel "$TOP/$DEPLOY_PARENT/$TARGET" >/dev/null ||
     die "deployment $TARGET has no kernel with a matching initramfs"
 
+# A rollback is a deliberate choice, so it ends any boot-counting trial: the
+# chosen deployment boots without counting and no fallback happens.
+end_trial() {
+    trial=$(bootenv_get "$ESP" void_trial)
+    if [ -n "$trial" ]; then
+        if trial_clear "$ESP"; then
+            log "ended the boot-counting trial of $trial"
+        else
+            warn "could not end the boot-counting trial"
+        fi
+    fi
+}
+
 if [ "$TARGET" = "$CURRENT" ]; then
     log "deployment $TARGET is already the default"
+    end_trial
+    sync
     DONE=yes
     exit 0
 fi
@@ -125,6 +140,7 @@ GRUB_CHANGED=yes
 "$SELF_DIR/void-grub" --root "$TOP" --uuid "$ROOT_UUID" --id "$TARGET" \
     --write "$GRUB_CFG" || die "could not write $GRUB_CFG"
 write_current "$TOP" "$TARGET" || die "could not record the new default"
+end_trial
 sync
 DONE=yes
 

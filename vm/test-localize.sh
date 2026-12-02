@@ -125,6 +125,9 @@ en_US.UTF-8 UTF-8
 EOF
     printf 'LANG=en_US.UTF-8\nLC_COLLATE=C\n' > "$r/etc/locale.conf"
     printf '#KEYMAP="es"\nKEYMAP=us\nHARDWARECLOCK="UTC"\n' > "$r/etc/rc.conf"
+    mkdir -p "$r/etc/mango"
+    printf 'xkb_rules_layout=us\n # xkb_rules_layout=fr\n  xkb_rules_variant = intl\nrepeat_rate=25\n\nexec_once = noctalia' \
+        > "$r/etc/mango/config.conf"
 
     for l in de de_DE de@hebrew en en_GB es fr pt_BR; do
         mkdir -p "$r/usr/share/locale/$l/LC_MESSAGES"
@@ -265,6 +268,16 @@ expect "xkb layout" "$x" "XKB_DEFAULT_LAYOUT=de,us"
 expect "xkb variant" "$x" "XKB_DEFAULT_VARIANT=,"
 expect "xkb options" "$x" "XKB_DEFAULT_OPTIONS=grp:win_space_toggle"
 
+g=$r/etc/mango/config.conf
+expect "mango layout" "$g" "xkb_rules_layout=de,us"
+expect "mango variant" "$g" "xkb_rules_variant=,"
+expect "mango options" "$g" "xkb_rules_options=grp:win_space_toggle"
+reject "old mango layout gone" "$g" "xkb_rules_layout=us"
+reject "old mango variant gone" "$g" "intl"
+expect "mango comments stay" "$g" " # xkb_rules_layout=fr"
+expect "other mango lines stay" "$g" "repeat_rate=25"
+expect "last mango line stays whole" "$g" "exec_once = noctalia"
+
 expect "refreshes the repositories" "$c" "xbps-install -r $r -S"
 expect "installs the missing font" "$c" "xbps-install -r $r -y font-new"
 reject "does not reinstall a present font" "$c" "-y font-kept"
@@ -305,6 +318,7 @@ expect "settings only: rc.conf" "$r/etc/rc.conf" 'KEYMAP="es"'
 has "settings only: translations stay" "$r/usr/share/locale/es"
 has "settings only: keymaps stay" "$r/usr/share/kbd/keymaps/mac/all/mac-es.map.gz"
 gone "settings only: no xkb.env" "$r/etc/void/xkb.env"
+expect "settings only: mango layout stays" "$r/etc/mango/config.conf" "xkb_rules_layout=us"
 reject "settings only: no packages touched" "$c" "xbps"
 
 # --- bad input ---------------------------------------------------------------
@@ -335,6 +349,9 @@ expect "the good value still counts" "$r/etc/void/xkb.env" \
     "XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle"
 [ "$(wc -l < "$r/etc/void/xkb.env")" -eq 1 ] && ok "no rejected value written" ||
     bad "no rejected value written"
+expect "mango: rejected layout keeps the old one" "$r/etc/mango/config.conf" "xkb_rules_layout=us"
+expect "mango: the good value is written" "$r/etc/mango/config.conf" \
+    "xkb_rules_options=grp:alt_shift_toggle"
 expect "inherited variables are ignored" "$r/etc/locale.conf" "LANG=en_US.UTF-8"
 found "rejects bad package names" "$t/log" "not a package name: --force"
 reject "bad package names: nothing installed or removed" "$c" "xbps-"

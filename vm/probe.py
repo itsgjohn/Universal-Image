@@ -44,7 +44,7 @@ cmd = [
     "-accel", "tcg,thread=multi",
     "-cpu", "max",
     "-smp", "4",
-    "-m", "4096",
+    "-m", os.environ.get("VM_MEM", "4096"),
     "-drive", f"if=pflash,format=qcow2,readonly=on,file={OVMF_CODE}",
     "-drive", f"if=pflash,format=qcow2,file={OVMF_VARS}",
     "-drive", f"file={RUN_IMG},format=qcow2,if=ide,discard=unmap",
@@ -122,6 +122,16 @@ try:
     for command in commands:
         child.sendline(command)
         child.expect("PROMPT> ", timeout=90)
+
+    # Idle RAM with the desktop up (Mango + Noctalia): the target is < 500 MB.
+    idle = read_value(
+        "IDLERAM",
+        "awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{print int((t-a)/1024)}' /proc/meminfo",
+    )
+    print(f"IDLE RAM: {idle} MB used (target < 500)", flush=True)
+    # Where it goes: kernel/shmem categories, then the biggest processes by RSS.
+    child.sendline("echo ==SMAPS==; for n in noctalia mango; do p=$(pgrep -x $n | head -1); echo $n; grep -E 'Rss|Pss|Anon|Shmem' /proc/$p/smaps_rollup | tr '\\n' ' '; echo; grep -E 'Rss|Anon|File|Shmem' /proc/$p/status | tr '\\n' ' '; echo; tr '\\0' ' ' < /proc/$p/cmdline; echo; grep -E 'dri|render|llvm|mesa|swrast|libgallium|zink' /proc/$p/maps | awk '{print $6}' | sort -u | head; done; echo ==ENV==; env | grep -E 'WLR|MESA|LIBGL|QT_|GALLIUM|QSG'; ls /dev/dri; echo ==FREE==; free -m; free -V; echo ==MEM==; grep -E 'MemTotal|MemFree|MemAvailable|^Cached|Buffers|Shmem:|Slab|SUnreclaim|AnonPages|KernelStack|PageTables|Mapped' /proc/meminfo; echo ==TOP==; ps -eo rss,comm --sort=-rss | head -12; echo ==DF==; df -m -x btrfs -x vfat 2>/dev/null | tail -n +2")
+    child.expect("PROMPT> ", timeout=30)
 
     child.sendline("echo ==TOOLS==; sh /usr/share/void-test/check-tools.sh")
     child.expect(r"TOOLS RESULT: (pass|fail)", timeout=240)

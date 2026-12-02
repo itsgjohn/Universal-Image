@@ -24,6 +24,47 @@ load_xkb_env() {
     done < /etc/void/xkb.env
 }
 
+# Boot counting (void-boot-ok) leaves this note when an update failed to boot
+# and the system went back to the previous deployment. It is shown on the tty
+# at login and as a desktop notice; once the notice has been given, a copy in
+# the user's state directory marks it as seen.
+BOOT_NOTE=/var/lib/void/boot-failed
+NOTE_SEEN=${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/void/boot-failed-seen
+
+# boot_note_text: the message, or fail if there is no note or it was seen.
+# The note is parsed, never executed.
+boot_note_text() {
+    [ -r "$BOOT_NOTE" ] || return 1
+    if [ -r "$NOTE_SEEN" ] && [ "$(cat "$NOTE_SEEN")" = "$(cat "$BOOT_NOTE")" ]; then
+        return 1
+    fi
+    failed=$(sed -n 's/^failed=\([A-Za-z0-9_.-]*\)$/\1/p' "$BOOT_NOTE")
+    good=$(sed -n 's/^good=\([A-Za-z0-9_.-]*\)$/\1/p' "$BOOT_NOTE")
+    when=$(sed -n 's/^date=\([0-9A-Z :-]*\)$/\1/p' "$BOOT_NOTE")
+    [ -n "$failed" ] && [ -n "$good" ] || return 1
+    printf 'The update %s did not start after 3 tries (%s).\n' "$failed" "$when"
+    printf 'The system went back to %s. %s is kept; "void-rollback -t %s" (as root) tries it again.\n' \
+        "$good" "$failed" "$failed"
+}
+
+# boot_note_notify: give the desktop notice once the notification daemon
+# (Noctalia) is up, then mark the note as seen. Runs in the background.
+boot_note_notify() {
+    sleep 15
+    msg=$(boot_note_text) || return 0
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical "Update did not start" "$msg" || true
+    fi
+    mkdir -p "$(dirname -- "$NOTE_SEEN")" && cat "$BOOT_NOTE" > "$NOTE_SEEN" || return 0
+    echo "void-session: boot-failed note shown"
+}
+
+if [ "${1:-}" != "--session" ] && msg=$(boot_note_text); then
+    echo
+    printf '%s\n' "$msg" | sed 's/^/*** /'
+    echo
+fi
+
 if [ "${1:-}" = "--session" ]; then
     shift
 
@@ -49,7 +90,15 @@ if [ "${1:-}" = "--session" ]; then
     fi
 
     load_xkb_env
+    boot_note_notify >>"${HOME:-/tmp}/.mango.log" 2>&1 &
+    automount_pid=
+    if [ -x /usr/bin/void-automount ]; then
+        /usr/bin/void-automount >>"${HOME:-/tmp}/.automount.log" 2>&1 &
+        automount_pid=$!
+    fi
     /usr/bin/mango >>"${HOME:-/tmp}/.mango.log" 2>&1 || true
+    # The automounter ends with the session.
+    [ -z "$automount_pid" ] || kill "$automount_pid" 2>/dev/null || true
     fallback_shell
 fi
 

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Nothing to undo: the swap stays until shutdown.
+exit 0

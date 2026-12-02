@@ -1,0 +1,154 @@
+#!/bin/sh
+# void-automount: mount removable drives and phones for the desktop user.
+#
+# Started in the background by void-session before Mango and stopped with the
+# session. It runs as the user; udisks and polkit allow that for the active
+# local session.
+#
+# Drives: `udisksctl monitor` reports new block devices. A device is mounted
+# (under /run/media/<user>/<label>) only if udisks says it holds a filesystem
+# and is not a system, hidden or already mounted device. Internal disks are
+# system devices, so they stay alone. Drives already plugged in are handled at
+# start.
+# Phones: `gio mount -o` reports new MTP/AFC/PTP volumes, which are mounted
+# with `gio mount` (they appear under /run/user/<uid>/gvfs/). Untested on real
+# hardware.
+# Missing tools: that part is skipped silently.
+set -u
+
+OBJ=/org/freedesktop/UDisks2/block_devices
+
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+# notify TITLE BODY: desktop notice if possible; never fails.
+notify() {
+    have notify-send || return 0
+    notify-send -a Drives -t 6000 "$1" "$2" >/dev/null 2>&1 || true
+}
+
+# prop INFO KEY: value of one property from `udisksctl info`.
+prop() {
+    printf '%s\n' "$1" | sed -n "s/^ *$2: *//p" | head -n 1
+}
+
+# try_mount NAME: mount /dev/NAME if it qualifies. udisks may still be
+# probing a new device, so wait up to 8 s for its usage to be known.
+try_mount() {
+    dev=/dev/$1
+    tries=0
+    while :; do
+        info=$(udisksctl info -b "$dev" 2>/dev/null) || return 0
+        [ -n "$(prop "$info" IdUsage)" ] && break
+        tries=$((tries + 1))
+        [ "$tries" -lt 8 ] || return 0
+        sleep 1
+    done
+    [ "$(prop "$info" IdUsage)" = filesystem ] || return 0
+    [ "$(prop "$info" HintAuto)" = true ] || return 0
+    [ "$(prop "$info" HintIgnore)" = false ] || return 0
+    [ "$(prop "$info" HintSystem)" = false ] || return 0
+    [ -z "$(prop "$info" MountPoints)" ] || return 0
+    label=$(prop "$info" IdLabel)
+    if out=$(udisksctl mount -b "$dev" --no-user-interaction 2>&1); then
+        where=${out#*" at "}
+        echo "void-automount: $out"
+        notify "${label:-Drive} mounted" "${where%.}"
+    else
+        echo "void-automount: mount failed: $out"
+    fi
+}
+
+# disk_loop: read `udisksctl monitor` output on stdin.
+# shellcheck disable=SC2329 # called by start_watch
+disk_loop() {
+    while IFS= read -r line; do
+        case $line in
+            *": Added $OBJ/"*) try_mount "${line##*/}" & ;;
+        esac
+    done
+}
+
+# mount_phones: mount every MTP, AFC or PTP volume that is not mounted yet.
+mount_phones() {
+    listing=$(gio mount -li 2>/dev/null) || return 0
+    printf '%s\n' "$listing" | sed -n 's/^ *activation_root=//p' |
+        grep -E '^(mtp|afc|gphoto2)://' |
+        while IFS= read -r uri; do
+            case $listing in
+                *"-> $uri"*) continue ;;
+            esac
+            if gio mount "$uri" >/dev/null 2>&1; then
+                echo "void-automount: mounted $uri"
+                notify "Phone mounted" "Files are under /run/user/$(id -u)/gvfs/"
+            fi
+        done
+}
+
+# phone_loop: read `gio mount -o` output on stdin.
+# shellcheck disable=SC2329 # called by start_watch
+phone_loop() {
+    while IFS= read -r line; do
+        case $line in
+            "Volume added:"*|"Drive connected:"*) mount_phones ;;
+        esac
+    done
+}
+
+# line_buffered CMD...: run CMD with line-buffered output where possible, so
+# events are not held back in a pipe buffer.
+line_buffered() {
+    if have stdbuf; then
+        exec stdbuf -oL "$@"
+    fi
+    exec "$@"
+}
+
+dir=${XDG_RUNTIME_DIR:-/tmp}/void-automount.$$
+pids=
+
+stop() {
+    # shellcheck disable=SC2086 # pids is a list of numbers
+    [ -z "$pids" ] || kill $pids 2>/dev/null
+    rm -rf "$dir"
+    exit 0
+}
+trap stop TERM INT HUP
+
+mkdir -m 700 "$dir" || exit 0
+
+# start_watch NAME READER CMD...: run CMD, feeding its output to the function
+# READER through a FIFO, so that both can be stopped by pid.
+start_watch() {
+    name=$1
+    reader=$2
+    shift 2
+    mkfifo "$dir/$name" || return 0
+    line_buffered "$@" >"$dir/$name" 2>/dev/null &
+    pids="$pids $!"
+    "$reader" <"$dir/$name" &
+    pids="$pids $!"
+}
+
+if have udisksctl; then
+    start_watch disks disk_loop udisksctl monitor
+    # Drives that were plugged in before the session started.
+    for dev in /sys/class/block/*; do
+        name=${dev##*/}
+        case $name in
+            loop*|ram*|zram*|dm-*|sr*|fd*) continue ;;
+        esac
+        try_mount "$name" &
+    done
+fi
+
+if have gio; then
+    start_watch phones phone_loop gio mount -o
+    mount_phones &
+fi
+
+# Nothing to watch: leave.
+[ -n "$pids" ] || exit 0
+wait
+stop

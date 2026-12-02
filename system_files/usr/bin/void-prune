@@ -3,7 +3,8 @@
 #
 # Without IDs: delete what void-update would delete (KEEP_DEPLOYMENTS in
 # common.sh). With IDs: delete exactly those. The default and the running
-# deployment are never deleted. Rewrites grub.cfg afterwards.
+# deployment are never deleted, nor, while a boot-counting trial is active,
+# the trial and its fallback. Rewrites grub.cfg afterwards.
 # /var and /home are not touched.
 
 set -eu
@@ -64,17 +65,17 @@ cleanup() {
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
-# A dry run only reads the Btrfs filesystem, so it leaves the ESP alone.
-if [ "$DRY_RUN" = yes ]; then
-    open_system "$WORK" noesp
-else
-    open_system "$WORK"
-fi
+# The ESP is needed even for a dry run: its boot-counting block names
+# deployments that must be kept.
+open_system "$WORK"
 
 CURRENT=$(read_current "$TOP") || die "no default deployment recorded"
 [ -d "$TOP/$DEPLOY_PARENT/$CURRENT" ] ||
     die "default deployment missing: $DEPLOY_PARENT/$CURRENT"
 BOOTED=$(booted_deployment) || BOOTED=
+TRIAL=$(bootenv_get "$ESP" void_trial)
+GOOD=
+[ -z "$TRIAL" ] || GOOD=$(bootenv_get "$ESP" void_good)
 IDS=$(list_deployments_in "$TOP")
 
 # exists <id>: an exact match against the list, never a pattern or a path.
@@ -94,12 +95,16 @@ if [ $# -gt 0 ]; then
             die "$id is the default deployment (nothing deleted)"
         [ "$id" != "$BOOTED" ] ||
             die "$id is the running deployment (nothing deleted)"
+        [ -z "$TRIAL" ] || [ "$id" != "$TRIAL" ] ||
+            die "$id is on a boot-counting trial (nothing deleted)"
+        [ -z "$GOOD" ] || [ "$id" != "$GOOD" ] ||
+            die "$id is the fallback of a boot-counting trial (nothing deleted)"
         LIST="$LIST$id
 "
     done
     LIST=$(printf '%s' "$LIST" | sort -ru)
 else
-    LIST=$(prune_list "$TOP") || die "cannot decide what to delete"
+    LIST=$(prune_list "$TOP" "$ESP") || die "cannot decide what to delete"
 fi
 
 if [ -z "$LIST" ]; then

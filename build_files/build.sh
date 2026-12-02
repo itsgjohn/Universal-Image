@@ -86,6 +86,7 @@ app_packages="
     gvfs
     gvfs-mtp
     gvfs-afc
+    libnotify
     mangowc
     noctalia
     ripgrep
@@ -195,7 +196,7 @@ step "Configuring runit services"
 service_dir=/etc/runit/runsvdir/default
 mkdir -p "$service_dir"
 
-for service in udevd dbus elogind polkitd NetworkManager usbmuxd; do
+for service in udevd dbus elogind polkitd NetworkManager usbmuxd zram void-boot-ok; do
     if [ -d "/etc/sv/$service" ]; then
         ln -sfnT "/etc/sv/$service" "$service_dir/$service"
     else
@@ -250,6 +251,79 @@ for module in btrfs.ko ahci.ko; do
         exit 1
     fi
 done
+
+step "Writing the firmware map"
+# void-prune-firmware runs on the installed machine with only sh and awk, so
+# the kmod work happens here. One line per (firmware, module) pair, from
+# modinfo "firmware:" of every loadable module and modules.builtin.modinfo:
+#   <firmware name> TAB <module> TAB <flags>
+# Flags: U = the module, or a module that depends on it, has a usb: alias
+# (the firmware may serve a plug-in device, so it is always kept);
+# A = a built-in module without aliases (always running); - = neither.
+fwmap=/usr/share/void/firmware-map
+fwtmp=$(mktemp -d)
+for kdir in /usr/lib/modules/*/; do
+    [ -f "$kdir/modules.dep" ] || continue
+    find "$kdir" -type f -name '*.ko*' -exec modinfo {} + >> "$fwtmp/modinfo"
+    if [ -f "$kdir/modules.builtin.modinfo" ]; then
+        tr '\0' '\n' < "$kdir/modules.builtin.modinfo" >> "$fwtmp/builtin"
+    fi
+done
+touch "$fwtmp/modinfo" "$fwtmp/builtin"
+awk -v OFS='\t' '
+    function norm(m) { gsub(/-/, "_", m); return m }
+    function val(s) { sub(/^[^:]*:[ \t]*/, "", s); return s }
+    FNR == 1 { part++ }
+    # Loadable modules: modinfo blocks, each starting with "filename:".
+    part == 1 && /^filename:/ {
+        m = val($0); sub(/.*\//, "", m); sub(/\.ko.*$/, "", m); mod = norm(m)
+        next
+    }
+    part == 1 && /^alias:/ {
+        a = val($0); alias[mod] = 1; if (a ~ /^usb:/) usb[mod] = 1; next
+    }
+    part == 1 && /^firmware:/ { pair[++np] = val($0) "\t" mod; next }
+    part == 1 && /^depends:/ {
+        n = split(val($0), d, ",")
+        for (i = 1; i <= n; i++) if (d[i] != "") { ne++; efrom[ne] = mod; eto[ne] = norm(d[i]) }
+        next
+    }
+    # Built-in modules: "module.key=value" lines.
+    part == 2 {
+        dot = index($0, "."); eq = index($0, "=")
+        if (dot == 0 || eq < dot) next
+        mod = norm(substr($0, 1, dot - 1)); key = substr($0, dot + 1, eq - dot - 1)
+        v = substr($0, eq + 1); builtin[mod] = 1
+        if (key == "alias") { alias[mod] = 1; if (v ~ /^usb:/) usb[mod] = 1 }
+        else if (key == "firmware") pair[++np] = v "\t" mod
+    }
+    END {
+        # A module that a USB driver depends on is loaded for that USB device
+        # too: pass the flag down the dependency edges until nothing changes.
+        do {
+            changed = 0
+            for (i = 1; i <= ne; i++)
+                if ((efrom[i] in usb) && !(eto[i] in usb)) { usb[eto[i]] = 1; changed = 1 }
+        } while (changed)
+        for (i = 1; i <= np; i++) {
+            split(pair[i], p, "\t"); m = p[2]; f = ""
+            if (m in usb) f = "U"
+            if ((m in builtin) && !(m in alias)) f = f "A"
+            if (f == "") f = "-"
+            print p[1], m, f
+        }
+    }
+' "$fwtmp/modinfo" "$fwtmp/builtin" | sort -u > "$fwtmp/map"
+rm -f "$fwtmp/modinfo" "$fwtmp/builtin"
+if [ ! -s "$fwtmp/map" ]; then
+    echo "ERROR: the firmware map is empty (no modinfo firmware entries)" >&2
+    exit 1
+fi
+mkdir -p "${fwmap%/*}"
+mv "$fwtmp/map" "$fwmap"
+chmod 0644 "$fwmap"
+rmdir "$fwtmp"
+awk -F "\t" '$3 ~ /U/ { u++ } END { printf "  %d firmware entries, %d USB\n", NR, u }' "$fwmap"
 
 step "Cleaning package cache"
 xbps-remove -yO
